@@ -8,7 +8,7 @@ cn-mail-mcp 是面向任意 MCP 客户端的 IMAP/SMTP 服务。默认权限是*
 
 ## 不变式
 
-1. 默认档位是 `read`（`.cn-mail-mcp.json`）。`delete` / `organize` / `manage` / `full` 没有实现。`draft` 和 `send` 要通过 `set_settings` 或 `cn-mail-mcp config` 显式打开。
+1. 默认档位是 `read`（`.cn-mail-mcp.json`）。`draft`、`manage` 和 `send` 要通过 `set_settings` 或 `cn-mail-mcp config` 显式打开。永久删除需要独立确认，仅限服务器标记的 Trash 与明确 UID，且要求 UIDPLUS；无客户端确认时拒绝。
 2. `send` 存在设置文件里（`mode` + `send_allowlist`），不在 `.env`。收件人由代码检查。通过 `set_settings` 打开 send 必须有非空白名单，并且先经过 elicitation 确认。`CN_MAIL_MCP_ACCOUNTS` JSON 必须使用 `authCodeEnv`，不能内联 `authCode`。
 3. SMTP 在服务器代码里分两步：第一次 `send_*` 只保存一次性 `confirm_token` 并返回预览，不连接 SMTP。第二次带上该 token 才发送。token 15 分钟过期、只能用一次，并且仍然要求档位 `send` 和白名单。打开 `send` / `allow_sensitive` 仍使用 MCP elicitation。`unbind_mailbox` 只解除绑定，不删除服务器邮件。`CN_MAIL_MCP_SEND_UNSAFE_NO_CONFIRM=1` 是测试用的危险开关，不是默认值。
 4. FETCH 使用 ImapFlow `download`，发出的是 `BODY.PEEK`。未读保持未读。读文件夹用 `readOnly: true`（`EXAMINE`）。写入只包括向 `\Drafts` / `\Sent` 做 IMAP `APPEND`。

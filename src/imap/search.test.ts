@@ -21,7 +21,7 @@ describe("toImapSearch", () => {
         unseen: true,
         limit: 10,
       }),
-    ).toEqual({ from: "a@b.com", unseen: true });
+    ).toEqual({ from: "a@b.com", seen: false });
   });
 });
 

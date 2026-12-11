@@ -1,7 +1,7 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
-type ProviderId = "qq" | "foxmail" | "exmail" | "163" | "126" | "custom";
+type ProviderId = "qq" | "foxmail" | "exmail" | "163" | "126" | "icloud" | "gmail" | "custom";
 
 export type ImapPreset = {
   provider: ProviderId;
@@ -14,7 +14,34 @@ export type ImapPreset = {
   smtpPort: number;
 };
 
+const GMAIL: ImapPreset = {
+  provider: "gmail",
+  host: "imap.gmail.com",
+  port: 993,
+  secure: true,
+  sendImapId: true,
+  disableImap4rev2: true,
+  smtpHost: "smtp.gmail.com",
+  smtpPort: 465,
+};
+
+const ICLOUD: ImapPreset = {
+  provider: "icloud",
+  host: "imap.mail.me.com",
+  port: 993,
+  secure: true,
+  sendImapId: false,
+  disableImap4rev2: true,
+  smtpHost: "smtp.mail.me.com",
+  smtpPort: 587,
+};
+
 const PRESETS: Record<string, ImapPreset> = {
+  "gmail.com": GMAIL,
+  "googlemail.com": GMAIL,
+  "icloud.com": ICLOUD,
+  "me.com": ICLOUD,
+  "mac.com": ICLOUD,
   "qq.com": {
     provider: "qq",
     host: "imap.qq.com",
@@ -92,19 +119,21 @@ const PROVIDER_SAMPLE: Record<string, string> = {
   "163": "user@163.com",
   "126": "user@126.com",
   exmail: "user@exmail.qq.com",
+  icloud: "user@icloud.com",
+  gmail: "user@gmail.com",
 };
 
 /** Resolve hosts from an address, or from an explicit provider choice (auto = by domain). */
 export function presetFor(address: string, provider?: string): ImapPreset {
   if (!provider || provider === "auto") return resolvePreset(address);
-  const sample = PROVIDER_SAMPLE[provider];
+  const sample = Object.hasOwn(PROVIDER_SAMPLE, provider) ? PROVIDER_SAMPLE[provider] : undefined;
   if (!sample) return resolvePreset(address);
   return resolvePreset(sample);
 }
 
 export function resolvePreset(address: string): ImapPreset {
   const domain = domainOf(address);
-  const exact = PRESETS[domain];
+  const exact = Object.hasOwn(PRESETS, domain) ? PRESETS[domain] : undefined;
   if (exact) return exact;
   if (EXMAIL_SUFFIXES.some((s) => domain.endsWith(s)) || domain === "exmail.qq.com") {
     return {
@@ -121,6 +150,56 @@ export function resolvePreset(address: string): ImapPreset {
   throw new Error(
     `no IMAP preset for @${domain}; set host (and optional port) on the account, TLS 993 required`,
   );
+}
+
+/** Standard uses; prefer server-advertised flags over these English fallback names. */
+export type SpecialFolderUse = "\\Inbox" | "\\Sent" | "\\Drafts" | "\\Archive" | "\\Junk" | "\\Trash";
+
+type FolderMap = Partial<Record<SpecialFolderUse, readonly string[]>>;
+
+const COMMON_FOLDERS: Record<SpecialFolderUse, readonly string[]> = {
+  "\\Inbox": ["INBOX"],
+  "\\Sent": ["Sent", "Sent Messages", "Sent Items"],
+  "\\Drafts": ["Drafts"],
+  "\\Archive": ["Archive", "Archives"],
+  "\\Junk": ["Junk", "Spam", "Junk E-mail", "Junk Email"],
+  "\\Trash": ["Trash", "Deleted Messages", "Deleted Items"],
+};
+
+const CHINESE_FOLDERS: FolderMap = {
+  "\\Sent": ["已发送", "已发送邮件"],
+  "\\Drafts": ["草稿箱", "草稿"],
+  "\\Archive": ["归档"],
+  "\\Junk": ["垃圾邮件", "垃圾箱"],
+  "\\Trash": ["已删除", "已删除邮件", "废纸篓"],
+};
+
+const PROVIDER_FOLDERS: Partial<Record<ProviderId, FolderMap>> = {
+  qq: CHINESE_FOLDERS,
+  foxmail: CHINESE_FOLDERS,
+  exmail: CHINESE_FOLDERS,
+  "163": CHINESE_FOLDERS,
+  "126": CHINESE_FOLDERS,
+  icloud: {
+    "\\Sent": ["Sent Messages"],
+    "\\Drafts": ["Drafts"],
+    "\\Archive": ["Archive"],
+    "\\Junk": ["Junk"],
+    "\\Trash": ["Deleted Messages"],
+  },
+  gmail: {
+    "\\Sent": ["[Gmail]/Sent Mail", "[Google Mail]/Sent Mail"],
+    "\\Drafts": ["[Gmail]/Drafts", "[Google Mail]/Drafts"],
+    "\\Archive": ["[Gmail]/All Mail", "[Google Mail]/All Mail"],
+    "\\Junk": ["[Gmail]/Spam", "[Google Mail]/Spam"],
+    "\\Trash": ["[Gmail]/Trash", "[Google Mail]/Trash"],
+  },
+};
+
+/** Candidate names only: resolve against existing selectable server paths, not by creating them. */
+export function specialFolderFallbacks(provider: string, use: SpecialFolderUse): readonly string[] {
+  const map = Object.hasOwn(PROVIDER_FOLDERS, provider) ? PROVIDER_FOLDERS[provider as ProviderId] : undefined;
+  return [...new Set([...(map?.[use] ?? []), ...COMMON_FOLDERS[use]])];
 }
 
 function stripHostBrackets(host: string): string {

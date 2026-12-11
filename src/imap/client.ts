@@ -2,9 +2,11 @@ import { ImapFlow } from "imapflow";
 import { loadAccounts, publicAccountView, unbindAccount, type Account } from "../config/accounts.js";
 import { loadDotEnv } from "../config/dotenv.js";
 import { resolveMailProxyUrl } from "../config/proxy.js";
-import { assertPublicMailHost } from "../config/presets.js";
+import { assertPublicMailHost, type SpecialFolderUse } from "../config/presets.js";
 import { logError, logInfo, logWarn, scrubSecrets } from "../log.js";
 import { collectAddresses, replyTargets } from "../mail/compose.js";
+import { assertRegularPath, requireSpecialPath, specialPath, validateIds, validateMailboxPath } from "../mail/manage.js";
+import { parseUnsubscribeHeaders } from "../mail/unsubscribe.js";
 import { attachmentNodes, textParts, type MimeNode } from "../mail/mime.js";
 import {
   assertComposeBody,
@@ -22,6 +24,7 @@ import type {
   ForwardInput,
   MailBackend,
   MessageBody,
+  MessageChanges,
   MessageMeta,
   OutboundResult,
   ReplyInput,
@@ -37,6 +40,7 @@ import { sendSmtp } from "../smtp/client.js";
 import { toImapSearch } from "./search.js";
 
 const MAX_FOLDERS = 200;
+const MAX_SEARCH_SCAN = 1000;
 const IMAP_IDLE_MS = 45_000;
 
 function scrubbedError(err: unknown, secrets: Array<string | undefined>): Error {
@@ -106,11 +110,14 @@ export class ImapMailBackend implements MailBackend {
 
   private createClient(account: Account): ImapFlow {
     const proxy = resolveMailProxyUrl();
+    const username = account.preset.provider === "icloud" && account.host.toLowerCase() === "imap.mail.me.com"
+      ? account.address.split("@")[0] || account.address
+      : account.address;
     const client = new ImapFlow({
       host: account.host,
       port: account.port,
       secure: true,
-      auth: { user: account.address, pass: account.authCode },
+      auth: { user: username, pass: account.authCode },
       logger: false,
       disableAutoIdle: true,
       disableIMAP4rev2: account.preset.disableImap4rev2,
@@ -199,6 +206,7 @@ export class ImapMailBackend implements MailBackend {
     fn: (client: ImapFlow) => Promise<T>,
     readOnly = true,
   ): Promise<T> {
+    validateMailboxPath(folder);
     return this.withConnection(account, async (client) => {
       const lock = await client.getMailboxLock(folder, { readOnly });
       try {
@@ -209,11 +217,8 @@ export class ImapMailBackend implements MailBackend {
     });
   }
 
-  private async specialUsePath(client: ImapFlow, use: "\\Drafts" | "\\Sent"): Promise<string> {
-    const boxes = await client.list();
-    const hit = boxes.find((b) => b.specialUse === use);
-    if (!hit) throw new Error(`no ${use} folder on this mailbox`);
-    return hit.path;
+  private async specialUsePath(client: ImapFlow, account: Account, use: SpecialFolderUse): Promise<string> {
+    return requireSpecialPath(account.preset.provider, await client.list(), use);
   }
 
   async listFolders(accountId: string): Promise<FolderInfo[]> {
@@ -234,7 +239,7 @@ export class ImapMailBackend implements MailBackend {
     return this.withMailbox(account, query.folder, async (client) => {
       const uids = await client.search(criteria, { uid: true });
       const list = Array.isArray(uids) ? uids : [];
-      const sliced = list.slice(-query.limit);
+      const sliced = list.slice(query.hasAttachment === undefined ? -query.limit : -MAX_SEARCH_SCAN);
       if (sliced.length === 0) return [];
       const out: MessageMeta[] = [];
       for await (const msg of client.fetch(
@@ -243,6 +248,7 @@ export class ImapMailBackend implements MailBackend {
         { uid: true },
       )) {
         const atts = attachmentNodes(msg.bodyStructure as MimeNode | undefined);
+        if (query.hasAttachment !== undefined && (atts.length > 0) !== query.hasAttachment) continue;
         const env = msg.envelope;
         out.push(
           redactSearchHit(
@@ -259,80 +265,261 @@ export class ImapMailBackend implements MailBackend {
           ),
         );
       }
-      return out.reverse();
+      return out.sort((a, b) => b.uid - a.uid).slice(0, query.limit);
     });
   }
 
   async getMessage(accountId: string, folder: string, uid: number): Promise<MessageBody> {
     const account = this.account(accountId);
     return this.withMailbox(account, folder, async (client) => {
-      const envMsg = await client.fetchOne(String(uid), { envelope: true, uid: true }, { uid: true });
-      if (!envMsg) throw new Error(`message ${uid} not found in ${folder}`);
-      const env = envMsg.envelope;
-      const from = envelopeAddr(env?.from);
-      const date = env?.date ? new Date(env.date).toISOString() : undefined;
-      const envCls = classifyEnvelope(from, env?.subject);
-      if (envCls) {
-        logInfo("mail.blocked", { accountId, uid, class: envCls, stage: "envelope" });
-        return blockedStub(uid, folder, from, date, envCls);
-      }
+      const result = await this.readMessage(client, accountId, folder, uid);
+      if (!result) throw new Error(`message ${uid} not found in ${folder}`);
+      return result;
+    });
+  }
 
-      const msg = await client.fetchOne(
-        String(uid),
-        { envelope: true, bodyStructure: true, uid: true },
-        { uid: true },
-      );
-      if (!msg) throw new Error(`message ${uid} not found in ${folder}`);
-      const structure = msg.bodyStructure as MimeNode | undefined;
-      const parts = textParts(structure);
-      let plain: string | undefined;
-      let html: string | undefined;
-      if (parts.plain) {
-        const downloaded = await client.download(String(uid), parts.plain.part, {
-          uid: true,
-          maxBytes: DEFAULT_BODY_LIMIT + 1,
-        });
-        plain = await streamToString(downloaded.content, DEFAULT_BODY_LIMIT + 1);
+  private async readMessage(client: ImapFlow, accountId: string, folder: string, uid: number): Promise<MessageBody | undefined> {
+    const envMsg = await client.fetchOne(String(uid), { envelope: true, uid: true }, { uid: true });
+    if (!envMsg) return undefined;
+    const env = envMsg.envelope;
+    const from = envelopeAddr(env?.from);
+    const date = env?.date ? new Date(env.date).toISOString() : undefined;
+    const envCls = classifyEnvelope(from, env?.subject);
+    if (envCls) {
+      logInfo("mail.blocked", { accountId, uid, class: envCls, stage: "envelope" });
+      return blockedStub(uid, folder, from, date, envCls);
+    }
+
+    const msg = await client.fetchOne(
+      String(uid),
+      { envelope: true, bodyStructure: true, uid: true },
+      { uid: true },
+    );
+    if (!msg) throw new Error(`message ${uid} not found in ${folder}`);
+    const structure = msg.bodyStructure as MimeNode | undefined;
+    const parts = textParts(structure);
+    let plain: string | undefined;
+    let html: string | undefined;
+    if (parts.plain) {
+      const downloaded = await client.download(String(uid), parts.plain.part, {
+        uid: true,
+        maxBytes: DEFAULT_BODY_LIMIT + 1,
+      });
+      plain = await streamToString(downloaded.content, DEFAULT_BODY_LIMIT + 1);
+    }
+    if (parts.html) {
+      const downloaded = await client.download(String(uid), parts.html.part, {
+        uid: true,
+        maxBytes: DEFAULT_BODY_LIMIT + 1,
+      });
+      html = await streamToString(downloaded.content, DEFAULT_BODY_LIMIT + 1);
+    }
+    const picked = pickBody(plain, html);
+    const { text, truncated } = truncateBody(picked);
+    const attachments = attachmentNodes(structure).map((a) => ({
+      filename: a.filename,
+      contentType: a.contentType,
+      size: a.size,
+      part: a.part,
+    }));
+    const id = messageId(accountId, folder, uid);
+    const fullEnv = msg.envelope;
+    const rfcMessageId = fullEnv?.messageId || undefined;
+    const inReplyTo = fullEnv?.inReplyTo || undefined;
+    return applyBodyGate(
+      {
+        uid,
+        folder,
+        from,
+        to: envelopeAddr(fullEnv?.to),
+        cc: envelopeAddr(fullEnv?.cc),
+        date,
+        subject: fullEnv?.subject,
+        body: text,
+        truncated,
+        wrapped: wrapUntrustedEmail(id, text),
+        attachments,
+        rfcMessageId,
+        replyTo: envelopeAddr(fullEnv?.replyTo),
+        inReplyTo,
+        references: [inReplyTo, rfcMessageId].filter(Boolean).join(" ") || undefined,
+      },
+      accountId,
+    );
+  }
+
+  async batchGetMessages(accountId: string, folder: string, uids: number[]): Promise<{ messages: MessageBody[]; missing: number[] }> {
+    return this.withMailbox(this.account(accountId), folder, async (client) => {
+      const messages: MessageBody[] = [];
+      const missing: number[] = [];
+      for (const uid of validateIds(uids)) {
+        const msg = await this.readMessage(client, accountId, folder, uid);
+        if (msg) messages.push(msg);
+        else missing.push(uid);
       }
-      if (parts.html) {
-        const downloaded = await client.download(String(uid), parts.html.part, {
-          uid: true,
-          maxBytes: DEFAULT_BODY_LIMIT + 1,
-        });
-        html = await streamToString(downloaded.content, DEFAULT_BODY_LIMIT + 1);
+      return { messages, missing };
+    });
+  }
+
+  async folderCounts(accountId: string, folder: string): Promise<{ total: number; unread: number }> {
+    validateMailboxPath(folder);
+    return this.withConnection(this.account(accountId), async (client) => {
+      const status = await client.status(folder, { messages: true, unseen: true });
+      if (status.messages === undefined || status.unseen === undefined) throw new Error("folder counts not returned");
+      return { total: status.messages, unread: status.unseen };
+    });
+  }
+
+  private async requireUids(client: ImapFlow, uids: number[]): Promise<number[]> {
+    const ids = validateIds(uids);
+    const found = await client.search({ uid: ids.join(",") }, { uid: true });
+    if (!Array.isArray(found) || ids.some((uid) => !found.includes(uid))) {
+      throw new Error("one or more UIDs no longer exist in the source folder");
+    }
+    return ids;
+  }
+
+  async setFlag(accountId: string, folder: string, uids: number[], flag: "\\Seen" | "\\Flagged", value: boolean): Promise<MessageChanges> {
+    return this.withMailbox(this.account(accountId), folder, async (client) => {
+      const ids = await this.requireUids(client, uids);
+      const ok = value ? await client.messageFlagsAdd(ids, [flag], { uid: true }) : await client.messageFlagsRemove(ids, [flag], { uid: true });
+      if (!ok) throw new Error("server did not acknowledge the flag change");
+      return { folder, uids: ids };
+    }, false);
+  }
+
+  async transfer(accountId: string, folder: string, uids: number[], action: "copy" | "move" | "archive" | "trash", destination?: string): Promise<MessageChanges> {
+    const account = this.account(accountId);
+    return this.withMailbox(account, folder, async (client) => {
+      const boxes = await client.list();
+      const target = action === "trash" ? requireSpecialPath(account.preset.provider, boxes, "\\Trash")
+        : action === "archive" ? requireSpecialPath(account.preset.provider, boxes, "\\Archive") : destination;
+      if (!target) throw new Error("provide a destination folder");
+      validateMailboxPath(target);
+      if (folder === target || (folder.toUpperCase() === "INBOX" && target.toUpperCase() === "INBOX")) throw new Error("source and destination must differ");
+      if (!boxes.some((box) => box.path === target && !box.flags.has("\\Noselect"))) throw new Error("destination folder is not selectable");
+      const ids = await this.requireUids(client, uids);
+      if (account.preset.provider === "gmail" && target === specialPath("gmail", boxes, "\\Archive")) {
+        if (action !== "archive" || folder.toUpperCase() !== "INBOX" || !client.capabilities.has("X-GM-EXT-1")) {
+          throw new Error("Gmail archive is supported from INBOX only via archive_messages");
+        }
+        if (!await client.messageFlagsRemove(ids, ["\\Inbox"], { uid: true, useLabels: true })) throw new Error("server did not acknowledge archiving");
+        return { folder, uids: ids, destination: target };
       }
-      const picked = pickBody(plain, html);
-      const { text, truncated } = truncateBody(picked);
-      const attachments = attachmentNodes(structure).map((a) => ({
-        filename: a.filename,
-        contentType: a.contentType,
-        size: a.size,
-        part: a.part,
-      }));
-      const id = messageId(accountId, folder, uid);
-      const fullEnv = msg.envelope;
-      const rfcMessageId = fullEnv?.messageId || undefined;
-      const inReplyTo = fullEnv?.inReplyTo || undefined;
-      return applyBodyGate(
-        {
-          uid,
-          folder,
-          from,
-          to: envelopeAddr(fullEnv?.to),
-          cc: envelopeAddr(fullEnv?.cc),
-          date,
-          subject: fullEnv?.subject,
-          body: text,
-          truncated,
-          wrapped: wrapUntrustedEmail(id, text),
-          attachments,
-          rfcMessageId,
-          replyTo: envelopeAddr(fullEnv?.replyTo),
-          inReplyTo,
-          references: [inReplyTo, rfcMessageId].filter(Boolean).join(" ") || undefined,
-        },
-        accountId,
-      );
+      return this.transferOnClient(client, folder, ids, target, action === "copy");
+    }, action === "copy");
+  }
+
+  private async transferOnClient(client: ImapFlow, folder: string, ids: number[], target: string, copy: boolean): Promise<MessageChanges> {
+    if (!copy && !client.capabilities.has("MOVE")) throw new Error("server does not support native UID MOVE; no changes made");
+    const result = copy ? await client.messageCopy(ids, target, { uid: true }) : await client.messageMove(ids, target, { uid: true });
+    if (!result) throw new Error("server did not acknowledge the transfer; check both folders before retrying");
+    return { folder, uids: ids, destination: target, ...(result.uidMap ? { destinationUids: Object.fromEntries(result.uidMap) } : {}) };
+  }
+
+  async permanentDelete(accountId: string, folder: string, uids: number[]): Promise<MessageChanges> {
+    const account = this.account(accountId);
+    return this.withMailbox(account, folder, async (client) => {
+      const boxes = await client.list();
+      // No name guessing for irreversible operations: require explicit SPECIAL-USE classification.
+      if (!boxes.some((box) => box.path === folder && box.specialUse === "\\Trash")) throw new Error("permanent deletion requires the server-marked Trash folder");
+      // ImapFlow otherwise falls back to a mailbox-wide EXPUNGE. Never allow that.
+      if (!client.capabilities.has("UIDPLUS")) throw new Error("server does not support scoped UID EXPUNGE; no changes made");
+      const ids = await this.requireUids(client, uids);
+      if (!await client.messageDelete(ids, { uid: true })) throw new Error("delete not confirmed; inspect Trash before retrying");
+      const remaining = await client.search({ uid: ids.join(",") }, { uid: true });
+      if (!Array.isArray(remaining) || remaining.length !== 0) throw new Error("some requested UIDs may remain; inspect Trash before retrying");
+      return { folder, uids: ids };
+    }, false);
+  }
+
+  async createFolder(accountId: string, path: string): Promise<{ path: string }> {
+    validateMailboxPath(path);
+    return this.withConnection(this.account(accountId), async (client) => {
+      const result = await client.mailboxCreate(path);
+      if (!result.created) throw new Error("server did not create the folder");
+      return { path: result.path };
+    });
+  }
+
+  async renameFolder(accountId: string, path: string, destination: string): Promise<{ path: string; destination: string }> {
+    validateMailboxPath(destination);
+    const account = this.account(accountId);
+    return this.withConnection(account, async (client) => {
+      const boxes = await client.list();
+      assertRegularPath(account.preset.provider, boxes, path);
+      if (boxes.some((b) => b.path === destination) || destination.toUpperCase() === "INBOX") throw new Error("destination already exists");
+      await client.mailboxRename(path, destination);
+      const changed = await client.list();
+      if (!changed.some((b) => b.path === destination) || changed.some((b) => b.path === path)) throw new Error("folder rename not verified");
+      return { path, destination };
+    });
+  }
+
+  async deleteFolder(accountId: string, path: string): Promise<{ path: string }> {
+    const account = this.account(accountId);
+    return this.withConnection(account, async (client) => {
+      const boxes = await client.list();
+      assertRegularPath(account.preset.provider, boxes, path);
+      const box = boxes.find((f) => f.path === path)!;
+      if (box.delimiter && boxes.some((b) => b.path.startsWith(path + box.delimiter))) throw new Error("folder has subfolders");
+      const status = await client.status(path, { messages: true });
+      if (status.messages !== 0) throw new Error("only a verified empty folder can be deleted");
+      await client.mailboxDelete(path);
+      if ((await client.list()).some((b) => b.path === path)) throw new Error("folder deletion not verified");
+      return { path };
+    });
+  }
+
+  async listDrafts(accountId: string, limit: number): Promise<{ folder: string; messages: MessageMeta[] }> {
+    const account = this.account(accountId);
+    const folder = await this.withConnection(account, (c) => this.specialUsePath(c, account, "\\Drafts"));
+    return { folder, messages: await this.search({ accountId, folder, limit }) };
+  }
+
+  async updateDraft(input: ComposeInput, uid: number): Promise<OutboundResult> {
+    const account = this.account(input.accountId);
+    assertComposeBody(input.body);
+    const folder = await this.withConnection(account, (c) => this.specialUsePath(c, account, "\\Drafts"));
+    return this.withMailbox(account, folder, async (client) => {
+      const old = await client.fetchOne(String(uid), { flags: true }, { uid: true });
+      if (!old || !old.flags?.has("\\Draft")) throw new Error("original draft not found");
+      const trash = await this.specialUsePath(client, account, "\\Trash");
+      if (trash === folder || !client.capabilities.has("MOVE") || !client.capabilities.has("UIDPLUS")) {
+        throw new Error("updating requires native UID MOVE and an identifiable new draft");
+      }
+      const mid = generateMessageId(domainOfAddress(account.address));
+      const raw = buildRfc822({ ...input, from: account.address, messageId: mid });
+      const result = await client.append(folder, raw, ["\\Draft"]);
+      if (!result || !result.uid || result.uid === uid) throw new Error("new draft UID not confirmed; original kept, check Drafts before retrying");
+      try {
+        await this.transferOnClient(client, folder, [uid], trash, false);
+      } catch {
+        throw new Error(`new draft UID ${result.uid} was saved; original could not be confirmed moved to Trash. Check Drafts and Trash before retrying.`);
+      }
+      return { folder, uid: result.uid, messageId: mid, to: input.to, cc: input.cc ?? [], subject: input.subject };
+    }, false);
+  }
+
+  async deleteDraft(accountId: string, uid: number): Promise<MessageChanges> {
+    const account = this.account(accountId);
+    const folder = await this.withConnection(account, (c) => this.specialUsePath(c, account, "\\Drafts"));
+    return this.withMailbox(account, folder, async (client) => {
+      const trash = await this.specialUsePath(client, account, "\\Trash");
+      if (trash === folder) throw new Error("Trash and Drafts must be different folders");
+      const old = await client.fetchOne(String(uid), { flags: true }, { uid: true });
+      if (!old || !old.flags?.has("\\Draft")) throw new Error("original draft not found");
+      return this.transferOnClient(client, folder, [uid], trash, false);
+    }, false);
+  }
+
+  async unsubscribeHeaders(accountId: string, folder: string, uid: number): Promise<{ urls: string[]; oneClick: boolean }> {
+    return this.withMailbox(this.account(accountId), folder, async (client) => {
+      const msg = await this.readMessage(client, accountId, folder, uid);
+      if (!msg) throw new Error("message not found");
+      assertNotBlocked(msg, "read unsubscribe headers on");
+      const raw = await client.fetchOne(String(uid), { headers: ["List-Unsubscribe", "List-Unsubscribe-Post"] }, { uid: true });
+      return parseUnsubscribeHeaders(raw ? raw.headers ?? "" : "");
     });
   }
 
@@ -420,10 +607,10 @@ export class ImapMailBackend implements MailBackend {
       body: input.body,
       messageId: messageIdHdr,
     });
-    const uid = await this.appendRaw(account, "\\Drafts", raw, ["\\Draft"]);
+    const { uid, path } = await this.appendRaw(account, "\\Drafts", raw, ["\\Draft"]);
     logInfo("mail.draft_saved", { accountId: account.id, to: input.to, subject: input.subject, uid });
     return {
-      folder: "Drafts",
+      folder: path,
       uid,
       messageId: messageIdHdr,
       to: input.to,
@@ -458,9 +645,9 @@ export class ImapMailBackend implements MailBackend {
       inReplyTo: orig.rfcMessageId,
       references: orig.references || orig.rfcMessageId,
     });
-    const uid = await this.appendRaw(account, "\\Drafts", raw, ["\\Draft"]);
+    const { uid, path } = await this.appendRaw(account, "\\Drafts", raw, ["\\Draft"]);
     logInfo("mail.draft_saved", { accountId: account.id, to: targets.to, subject, uid, replyToUid: input.uid });
-    return { folder: "Drafts", uid, messageId: messageIdHdr, to: targets.to, cc: targets.cc, subject };
+    return { folder: path, uid, messageId: messageIdHdr, to: targets.to, cc: targets.cc, subject };
   }
 
   async sendEmail(input: ComposeInput): Promise<OutboundResult> {
@@ -510,7 +697,7 @@ export class ImapMailBackend implements MailBackend {
 
   async sendDraft(accountId: string, uid: number): Promise<OutboundResult> {
     const account = this.account(accountId);
-    const draftsPath = await this.withConnection(account, (c) => this.specialUsePath(c, "\\Drafts"));
+    const draftsPath = await this.withConnection(account, (c) => this.specialUsePath(c, account, "\\Drafts"));
     const orig = await this.getMessage(accountId, draftsPath, uid);
     assertNotBlocked(orig, "send");
     const to = collectAddresses(orig.to);
@@ -589,12 +776,12 @@ export class ImapMailBackend implements MailBackend {
     use: "\\Drafts" | "\\Sent",
     raw: string,
     flags: string[],
-  ): Promise<number | undefined> {
+  ): Promise<{ path: string; uid?: number }> {
     return this.withConnection(account, async (client) => {
-      const path = await this.specialUsePath(client, use);
+      const path = await this.specialUsePath(client, account, use);
       const res = await client.append(path, raw, flags);
-      const uid = res && typeof res === "object" ? Number(res.uid) : undefined;
-      return Number.isFinite(uid) ? uid : undefined;
+      if (!res) throw new Error("server did not acknowledge appending the message");
+      return { path, uid: res.uid };
     });
   }
 }

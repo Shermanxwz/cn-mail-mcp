@@ -63,6 +63,8 @@ export type SearchQuery = {
   since?: string;
   before?: string;
   unseen?: boolean;
+  flagged?: boolean;
+  hasAttachment?: boolean;
   limit: number;
 };
 
@@ -101,6 +103,13 @@ export type OutboundResult = {
   sentCopied?: boolean;
 };
 
+export type MessageChanges = {
+  folder: string;
+  uids: number[];
+  destination?: string;
+  destinationUids?: Record<number, number>;
+};
+
 export type MailBackend = {
   listAccounts(): AccountInfo[];
   /** Re-read env / `.env` so a newly bound mailbox appears without killing the MCP process. */
@@ -110,6 +119,18 @@ export type MailBackend = {
   listFolders(accountId: string): Promise<FolderInfo[]>;
   search(query: SearchQuery): Promise<MessageMeta[]>;
   getMessage(accountId: string, folder: string, uid: number): Promise<MessageBody>;
+  batchGetMessages(accountId: string, folder: string, uids: number[]): Promise<{ messages: MessageBody[]; missing: number[] }>;
+  folderCounts(accountId: string, folder: string): Promise<{ total: number; unread: number }>;
+  setFlag(accountId: string, folder: string, uids: number[], flag: "\\Seen" | "\\Flagged", value: boolean): Promise<MessageChanges>;
+  transfer(accountId: string, folder: string, uids: number[], action: "copy" | "move" | "archive" | "trash", destination?: string): Promise<MessageChanges>;
+  permanentDelete(accountId: string, folder: string, uids: number[]): Promise<MessageChanges>;
+  createFolder(accountId: string, path: string): Promise<{ path: string }>;
+  renameFolder(accountId: string, path: string, destination: string): Promise<{ path: string; destination: string }>;
+  deleteFolder(accountId: string, path: string): Promise<{ path: string }>;
+  listDrafts(accountId: string, limit: number): Promise<{ folder: string; messages: MessageMeta[] }>;
+  updateDraft(input: ComposeInput, uid: number): Promise<OutboundResult>;
+  deleteDraft(accountId: string, uid: number): Promise<MessageChanges>;
+  unsubscribeHeaders(accountId: string, folder: string, uid: number): Promise<{ urls: string[]; oneClick: boolean }>;
   listAttachments(accountId: string, folder: string, uid: number): Promise<AttachmentMeta[]>;
   getAttachment(
     accountId: string,

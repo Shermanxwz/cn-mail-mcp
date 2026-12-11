@@ -43,7 +43,7 @@ export function classifyEnvelope(from?: string, subject?: string): SensitiveClas
   const local = localPart(from);
   const domain = domainOfFrom(from);
   const securityLocal = /^(?:security|accounts|password|no-?reply|noreply)$/.test(local);
-  if (securityLocal && /(verify|verification|login|signin|password|security|recover|reset|授权|验证)/i.test(sub)) {
+  if (securityLocal && !getSettings().sensitive_sender_allowlist?.includes(domain) && /(verify|verification|login|signin|password|security|recover|reset|授权|验证)/i.test(sub)) {
     return "otp";
   }
   if (

@@ -18,8 +18,8 @@ function printSettings(s: Settings): void {
 }
 
 function parseMode(raw: string | undefined): ConnectMode {
-  if (raw === "read" || raw === "draft" || raw === "send") return raw;
-  throw new Error("mode must be read, draft, or send");
+  if (raw === "read" || raw === "draft" || raw === "manage" || raw === "send") return raw;
+  throw new Error("mode must be read, draft, manage, or send");
 }
 
 export async function runCli(argv: string[]): Promise<void> {
@@ -140,8 +140,8 @@ async function runAccountsAdd(): Promise<void> {
   try {
     const address = (await rl.question("邮箱地址（例如 you@qq.com）：")).trim();
     const label = (await rl.question("备注（可空）：")).trim();
-    const providerRaw = (await rl.question("服务商 auto/qq/163/126/exmail（默认 auto）：")).trim() || "auto";
-    const provider = ["auto", "qq", "163", "126", "exmail"].includes(providerRaw) ? providerRaw : "auto";
+    const providerRaw = (await rl.question("服务商 auto/qq/163/126/exmail/icloud/gmail（默认 auto）：")).trim() || "auto";
+    const provider = ["auto", "qq", "163", "126", "exmail", "icloud", "gmail"].includes(providerRaw) ? providerRaw : "auto";
     const authCode = (await rl.question("IMAP 授权码（只在此终端输入，不要发给助手）：")).trim();
     const backend = new ImapMailBackend([]);
     const result = await commitMailbox(
@@ -159,11 +159,12 @@ async function runAccountsAdd(): Promise<void> {
 async function runSetup(): Promise<void> {
   const rl = createInterface({ input, output });
   try {
-    process.stdout.write("cn-mail-mcp 档位：1 只读  2 草稿  3 发送\n");
-    const choice = (await rl.question("选 [1/2/3]（默认 1）：")).trim() || "1";
+    process.stdout.write("cn-mail-mcp 档位：1 只读  2 草稿  3 发送  4 管理（不发信）\n");
+    const choice = (await rl.question("选 [1/2/3/4]（默认 1）：")).trim() || "1";
     let mode: ConnectMode = "read";
     if (choice === "2") mode = "draft";
     if (choice === "3") mode = "send";
+    if (choice === "4") mode = "manage";
     let allow: string[] = [];
     if (mode === "send") {
       const raw = await rl.question("发送白名单（逗号分隔，例如 you@qq.com）：");

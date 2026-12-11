@@ -10,7 +10,7 @@ import { bindStateCodec, type BindState } from "./state.js";
 const profileSchema = z.object({
   address: z.string().min(3).max(200),
   label: z.string().max(40).optional(),
-  provider: z.enum(["auto", "qq", "163", "126", "exmail"]).optional(),
+  provider: z.enum(["auto", "qq", "163", "126", "exmail", "icloud", "gmail"]).optional(),
 });
 
 /** Flat elicitation schema. No authorization-code field — spec forbids secrets in form mode. */
@@ -33,7 +33,7 @@ export const PROFILE_ELICIT_SCHEMA = {
       type: "string" as const,
       title: "服务商",
       description: "auto 按域名选择。",
-      enum: ["auto", "qq", "163", "126", "exmail"],
+      enum: ["auto", "qq", "163", "126", "exmail", "icloud", "gmail"],
       default: "auto",
     },
   },
@@ -60,7 +60,7 @@ export type AddMailboxDeps = {
 const argsSchema = z.object({
   address: z.string().optional(),
   label: z.string().optional(),
-  provider: z.enum(["auto", "qq", "163", "126", "exmail"]).optional(),
+  provider: z.enum(["auto", "qq", "163", "126", "exmail", "icloud", "gmail"]).optional(),
   account_id: z.string().optional(),
   bind_session: z.string().optional(),
 });

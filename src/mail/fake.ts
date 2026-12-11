@@ -2,6 +2,8 @@ import { assertAttachmentAllowed } from "../sanitize/attachments.js";
 import { pickBody, truncateBody } from "../sanitize/html.js";
 import { applyBodyGate, assertNotBlocked, redactSearchHit } from "../sanitize/present.js";
 import { messageId, wrapUntrustedEmail } from "../sanitize/untrusted.js";
+import { assertRegularPath, requireSpecialPath, validateIds, validateMailboxPath } from "./manage.js";
+import { parseUnsubscribeHeaders } from "./unsubscribe.js";
 import { collectAddresses, replyTargets } from "./compose.js";
 import {
   assertComposeBody,
@@ -18,6 +20,7 @@ import type {
   ForwardInput,
   MailBackend,
   MessageBody,
+  MessageChanges,
   MessageMeta,
   OutboundResult,
   ReplyInput,
@@ -36,6 +39,9 @@ export type FakeMessage = {
   html?: string;
   rfcMessageId?: string;
   replyTo?: string;
+  seen?: boolean;
+  flagged?: boolean;
+  headers?: string;
   attachments?: Array<{ filename: string; contentType: string; bytes: Buffer; part: string }>;
 };
 
@@ -55,6 +61,9 @@ export class FakeMailBackend implements MailBackend {
       }
       if (!list.some((f) => f.specialUse === "\\Sent")) {
         list.push({ path: "Sent Messages", name: "Sent Messages", specialUse: "\\Sent" });
+      }
+      if (!list.some((f) => f.specialUse === "\\Trash")) {
+        list.push({ path: "Trash", name: "Trash", specialUse: "\\Trash" });
       }
       this.folders[id] = list;
       this.messages[id] ??= [];
@@ -84,6 +93,7 @@ export class FakeMailBackend implements MailBackend {
 
   async search(query: SearchQuery): Promise<MessageMeta[]> {
     const msgs = this.messages[query.accountId] ?? [];
+    await this.requireFolder(query.accountId, query.folder);
     const hit = msgs.filter((m) => {
       if (m.folder !== query.folder) return false;
       if (query.from && !m.from.includes(query.from)) return false;
@@ -91,9 +101,12 @@ export class FakeMailBackend implements MailBackend {
       if (query.subject && !m.subject.includes(query.subject)) return false;
       if (query.since && m.date < query.since) return false;
       if (query.before && m.date >= query.before) return false;
+      if (query.unseen && m.seen) return false;
+      if (query.flagged !== undefined && Boolean(m.flagged) !== query.flagged) return false;
+      if (query.hasAttachment !== undefined && ((m.attachments?.length ?? 0) > 0) !== query.hasAttachment) return false;
       return true;
     });
-    return hit.slice(0, query.limit).map((m) =>
+    return hit.sort((a, b) => b.uid - a.uid).slice(0, query.limit).map((m) =>
       redactSearchHit(
         {
           uid: m.uid,
@@ -102,7 +115,6 @@ export class FakeMailBackend implements MailBackend {
           to: m.to,
           date: m.date,
           subject: m.subject,
-          snippet: (m.plain ?? "").slice(0, 180),
           hasAttachment: (m.attachments?.length ?? 0) > 0,
         },
         query.accountId,
@@ -141,6 +153,131 @@ export class FakeMailBackend implements MailBackend {
       },
       accountId,
     );
+  }
+
+  private async requireFolder(accountId: string, path: string): Promise<void> {
+    validateMailboxPath(path);
+    if (!(await this.listFolders(accountId)).some((f) => f.path === path)) throw new Error("folder does not exist");
+  }
+
+  async batchGetMessages(accountId: string, folder: string, uids: number[]): Promise<{ messages: MessageBody[]; missing: number[] }> {
+    await this.requireFolder(accountId, folder);
+    const messages: MessageBody[] = [];
+    const missing: number[] = [];
+    for (const uid of validateIds(uids)) {
+      if ((this.messages[accountId] ?? []).some((m) => m.folder === folder && m.uid === uid)) messages.push(await this.getMessage(accountId, folder, uid));
+      else missing.push(uid);
+    }
+    return { messages, missing };
+  }
+
+  async folderCounts(accountId: string, folder: string): Promise<{ total: number; unread: number }> {
+    await this.requireFolder(accountId, folder);
+    const messages = (this.messages[accountId] ?? []).filter((m) => m.folder === folder);
+    return { total: messages.length, unread: messages.filter((m) => !m.seen).length };
+  }
+
+  private async selected(accountId: string, folder: string, uids: number[]): Promise<FakeMessage[]> {
+    await this.requireFolder(accountId, folder);
+    const ids = validateIds(uids);
+    return ids.map((uid) => {
+      const m = (this.messages[accountId] ?? []).find((m) => m.folder === folder && m.uid === uid);
+      if (!m) throw new Error("one or more UIDs no longer exist in the source folder");
+      return m;
+    });
+  }
+
+  async setFlag(accountId: string, folder: string, uids: number[], flag: "\\Seen" | "\\Flagged", value: boolean): Promise<MessageChanges> {
+    const messages = await this.selected(accountId, folder, uids);
+    for (const m of messages) {
+      if (flag === "\\Seen") m.seen = value;
+      else m.flagged = value;
+    }
+    return { folder, uids: messages.map((m) => m.uid) };
+  }
+
+  async transfer(accountId: string, folder: string, uids: number[], action: "copy" | "move" | "archive" | "trash", destination?: string): Promise<MessageChanges> {
+    const acct = this.requireAccount(accountId);
+    const boxes = await this.listFolders(accountId);
+    const target = action === "trash" ? requireSpecialPath(acct.provider, boxes, "\\Trash")
+      : action === "archive" ? requireSpecialPath(acct.provider, boxes, "\\Archive") : destination;
+    if (!target || target === folder) throw new Error("source and destination must differ");
+    await this.requireFolder(accountId, target);
+    const messages = await this.selected(accountId, folder, uids);
+    const map: Record<number, number> = {};
+    for (const m of messages) {
+      const newUid = this.allocateUid(accountId);
+      map[m.uid] = newUid;
+      if (action === "copy") (this.messages[accountId] ??= []).push({ ...m, folder: target, uid: newUid });
+      else { m.folder = target; m.uid = newUid; }
+    }
+    return { folder, uids: uids.filter((u, i) => uids.indexOf(u) === i), destination: target, destinationUids: map };
+  }
+
+  async permanentDelete(accountId: string, folder: string, uids: number[]): Promise<MessageChanges> {
+    const folders = await this.listFolders(accountId);
+    if (!folders.some((f) => f.path === folder && f.specialUse === "\\Trash")) throw new Error("permanent deletion requires the server-marked Trash folder");
+    const messages = await this.selected(accountId, folder, uids);
+    this.messages[accountId] = (this.messages[accountId] ?? []).filter((m) => !messages.includes(m));
+    return { folder, uids: messages.map((m) => m.uid) };
+  }
+
+  async createFolder(accountId: string, path: string): Promise<{ path: string }> {
+    validateMailboxPath(path);
+    const boxes = await this.listFolders(accountId);
+    if (boxes.some((f) => f.path === path) || path.toUpperCase() === "INBOX") throw new Error("folder already exists");
+    const parts = path.split("/");
+    for (let i = 1; i <= parts.length; i++) {
+      const parent = parts.slice(0, i).join("/");
+      if (!boxes.some((f) => f.path === parent)) boxes.push({ path: parent, name: parts[i - 1] ?? parent });
+    }
+    return { path };
+  }
+
+  async renameFolder(accountId: string, path: string, destination: string): Promise<{ path: string; destination: string }> {
+    validateMailboxPath(destination);
+    const boxes = await this.listFolders(accountId);
+    assertRegularPath(this.requireAccount(accountId).provider, boxes, path);
+    if (boxes.some((f) => f.path === destination) || destination.toUpperCase() === "INBOX") throw new Error("destination already exists");
+    for (const f of boxes) if (f.path === path || f.path.startsWith(path + "/")) {
+      f.path = destination + f.path.slice(path.length);
+      f.name = f.path.split("/").at(-1) ?? f.path;
+    }
+    for (const m of this.messages[accountId] ?? []) if (m.folder === path || m.folder.startsWith(path + "/")) m.folder = destination + m.folder.slice(path.length);
+    return { path, destination };
+  }
+
+  async deleteFolder(accountId: string, path: string): Promise<{ path: string }> {
+    const boxes = await this.listFolders(accountId);
+    assertRegularPath(this.requireAccount(accountId).provider, boxes, path);
+    if (boxes.some((f) => f.path.startsWith(path + "/")) || (await this.folderCounts(accountId, path)).total !== 0) throw new Error("only an empty folder without subfolders can be deleted");
+    this.folders[accountId] = boxes.filter((f) => f.path !== path);
+    return { path };
+  }
+
+  async listDrafts(accountId: string, limit: number): Promise<{ folder: string; messages: MessageMeta[] }> {
+    const folder = requireSpecialPath(this.requireAccount(accountId).provider, await this.listFolders(accountId), "\\Drafts");
+    return { folder, messages: await this.search({ accountId, folder, limit }) };
+  }
+
+  async updateDraft(input: ComposeInput, uid: number): Promise<OutboundResult> {
+    const folder = (await this.listDrafts(input.accountId, 1)).folder;
+    await this.selected(input.accountId, folder, [uid]);
+    requireSpecialPath(this.requireAccount(input.accountId).provider, await this.listFolders(input.accountId), "\\Trash");
+    const next = await this.saveDraft(input);
+    await this.transfer(input.accountId, folder, [uid], "trash");
+    return next;
+  }
+
+  async deleteDraft(accountId: string, uid: number): Promise<MessageChanges> {
+    const folder = (await this.listDrafts(accountId, 1)).folder;
+    return this.transfer(accountId, folder, [uid], "trash");
+  }
+
+  async unsubscribeHeaders(accountId: string, folder: string, uid: number): Promise<{ urls: string[]; oneClick: boolean }> {
+    assertNotBlocked(await this.getMessage(accountId, folder, uid), "read unsubscribe headers on");
+    const [msg] = await this.selected(accountId, folder, [uid]);
+    return parseUnsubscribeHeaders(msg?.headers ?? "");
   }
 
   async listAttachments(accountId: string, folder: string, uid: number): Promise<AttachmentMeta[]> {
@@ -223,7 +360,8 @@ export class FakeMailBackend implements MailBackend {
   }
 
   async sendDraft(accountId: string, uid: number): Promise<OutboundResult> {
-    const orig = await this.getMessage(accountId, "Drafts", uid);
+    const { folder } = await this.listDrafts(accountId, 1);
+    const orig = await this.getMessage(accountId, folder, uid);
     assertNotBlocked(orig, "send");
     const to = collectAddresses(orig.to);
     const cc = collectAddresses(orig.cc);
@@ -237,6 +375,11 @@ export class FakeMailBackend implements MailBackend {
     return acct;
   }
 
+  private allocateUid(accountId: string): number {
+    while ((this.messages[accountId] ?? []).some((m) => m.uid === this.nextUid)) this.nextUid++;
+    return this.nextUid++;
+  }
+
   private putDraft(
     accountId: string,
     to: string[],
@@ -246,11 +389,12 @@ export class FakeMailBackend implements MailBackend {
   ): OutboundResult {
     this.requireAccount(accountId);
     assertComposeBody(body);
-    const uid = this.nextUid++;
+    const folder = requireSpecialPath(this.requireAccount(accountId).provider, this.folders[accountId] ?? [], "\\Drafts");
+    const uid = this.allocateUid(accountId);
     const mid = generateMessageId("qq.com");
     (this.messages[accountId] ??= []).push({
       uid,
-      folder: "Drafts",
+      folder,
       from: this.requireAccount(accountId).address,
       to: to.join(", "),
       cc: cc.join(", "),
@@ -259,7 +403,7 @@ export class FakeMailBackend implements MailBackend {
       plain: body,
       rfcMessageId: mid,
     });
-    return { folder: "Drafts", uid, messageId: mid, to, cc, subject };
+    return { folder, uid, messageId: mid, to, cc, subject };
   }
 
   private recordSend(

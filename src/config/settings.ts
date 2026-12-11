@@ -5,12 +5,13 @@ import { logError } from "../log.js";
 import { parseSendAllowlist } from "./allowlist.js";
 import { CONFIG_ENV_NAMES, envFirst } from "./env.js";
 
-export type ConnectMode = "read" | "draft" | "send";
+export type ConnectMode = "read" | "draft" | "manage" | "send";
 
 export type Settings = {
   mode: ConnectMode;
   send_allowlist: string[];
   allow_sensitive: boolean;
+  sensitive_sender_allowlist?: string[];
 };
 
 const DEFAULT_SETTINGS: Settings = {
@@ -64,7 +65,7 @@ export function sendCountPath(): string {
 function parseSettings(raw: unknown): Settings {
   if (!raw || typeof raw !== "object") return { ...DEFAULT_SETTINGS };
   const rec = raw as Record<string, unknown>;
-  const mode = rec.mode === "draft" || rec.mode === "send" || rec.mode === "read" ? rec.mode : "read";
+  const mode = rec.mode === "draft" || rec.mode === "manage" || rec.mode === "send" || rec.mode === "read" ? rec.mode : "read";
   const list = Array.isArray(rec.send_allowlist)
     ? rec.send_allowlist.map((x) => String(x).trim().toLowerCase()).filter(Boolean)
     : parseSendAllowlist(typeof rec.send_allowlist === "string" ? rec.send_allowlist : undefined);
@@ -72,6 +73,7 @@ function parseSettings(raw: unknown): Settings {
     mode,
     send_allowlist: list,
     allow_sensitive: rec.allow_sensitive === true,
+    ...(Array.isArray(rec.sensitive_sender_allowlist) ? { sensitive_sender_allowlist: normalizeDomains(rec.sensitive_sender_allowlist) } : {}),
   };
 }
 
@@ -96,11 +98,17 @@ export function getSettings(): Settings {
   return value;
 }
 
+function normalizeDomains(values: unknown[]): string[] {
+  const domains = values.filter((x): x is string => typeof x === "string").map((v) => v.trim().toLowerCase());
+  return [...new Set(domains.filter((v) => v.length <= 253 && /^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(v)))].slice(0, 50);
+}
+
 function normalize(next: Settings): Settings {
   const value: Settings = {
     mode: next.mode,
     send_allowlist: [...next.send_allowlist],
     allow_sensitive: next.allow_sensitive,
+    ...(next.sensitive_sender_allowlist ? { sensitive_sender_allowlist: normalizeDomains(next.sensitive_sender_allowlist) } : {}),
   };
   if (value.mode === "send" && value.send_allowlist.length === 0) {
     throw new Error("mode send requires a non-empty send_allowlist");
@@ -128,7 +136,11 @@ export function patchSettings(patch: Partial<Settings>): Settings {
 }
 
 export function canDraft(settings: Settings = getSettings()): boolean {
-  return settings.mode === "draft" || settings.mode === "send";
+  return settings.mode === "draft" || canManage(settings);
+}
+
+export function canManage(settings: Settings = getSettings()): boolean {
+  return settings.mode === "manage" || settings.mode === "send";
 }
 
 export function canSend(settings: Settings = getSettings()): boolean {
@@ -150,5 +162,6 @@ export function settingsGuide(settings: Settings = getSettings()): string {
   if (settings.mode === "draft") {
     return "草稿档：save_draft / save_reply_draft。";
   }
+  if (settings.mode === "manage") return "管理档：可写草稿、整理邮件和文件夹，不可通过 SMTP 发信。永久删除需要确认。";
   return "发送档。先预览，用户同意后再带 confirm_token 发送。";
 }

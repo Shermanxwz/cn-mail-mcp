@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assertPublicMailHost, isBlockedIp, isPrivateOrMetadataHost, resolvePreset } from "./presets.js";
+import { assertPublicMailHost, isBlockedIp, isPrivateOrMetadataHost, presetFor, resolvePreset, specialFolderFallbacks } from "./presets.js";
 
 describe("resolvePreset", () => {
   it("maps QQ and Foxmail to imap.qq.com:993", () => {
@@ -15,8 +15,34 @@ describe("resolvePreset", () => {
     expect(resolvePreset("user@corp.exmail.qq.com").host).toBe("imap.exmail.qq.com");
   });
 
+  it("maps Gmail and iCloud to their TLS IMAP and authenticated SMTP endpoints", () => {
+    expect(resolvePreset("a@GMAIL.COM")).toMatchObject({
+      provider: "gmail", host: "imap.gmail.com", port: 993, secure: true, smtpHost: "smtp.gmail.com", smtpPort: 465,
+    });
+    expect(resolvePreset("a@icloud.com")).toMatchObject({
+      provider: "icloud", host: "imap.mail.me.com", port: 993, secure: true, smtpHost: "smtp.mail.me.com", smtpPort: 587,
+    });
+    expect(resolvePreset("a@googlemail.com").provider).toBe("gmail");
+    expect(resolvePreset("a@me.com").provider).toBe("icloud");
+    expect(resolvePreset("a@mac.com").provider).toBe("icloud");
+    expect(presetFor("a@example.com", "gmail").host).toBe("imap.gmail.com");
+    expect(presetFor("a@example.com", "icloud").host).toBe("imap.mail.me.com");
+  });
+
   it("rejects unknown domains without an explicit host", () => {
-    expect(() => resolvePreset("a@gmail.com")).toThrow(/no IMAP preset/);
+    expect(() => resolvePreset("a@outlook.com")).toThrow(/no IMAP preset/);
+    expect(() => resolvePreset("a@constructor")).toThrow(/no IMAP preset/);
+  });
+});
+
+describe("specialFolderFallbacks", () => {
+  it("prefers provider-specific folder paths and keeps conventional Inbox", () => {
+    expect(specialFolderFallbacks("gmail", "\\Sent")[0]).toBe("[Gmail]/Sent Mail");
+    expect(specialFolderFallbacks("gmail", "\\Archive")).toContain("[Google Mail]/All Mail");
+    expect(specialFolderFallbacks("icloud", "\\Trash")[0]).toBe("Deleted Messages");
+    expect(specialFolderFallbacks("163", "\\Drafts")).toContain("草稿箱");
+    expect(specialFolderFallbacks("qq", "\\Inbox")).toEqual(["INBOX"]);
+    expect(specialFolderFallbacks("custom", "\\Junk")).toContain("Spam");
   });
 });
 

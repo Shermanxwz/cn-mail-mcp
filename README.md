@@ -1,10 +1,10 @@
 # cn-mail-mcp
 
-给任意 MCP 客户端用的 IMAP/SMTP 服务器，覆盖 QQ、163、126 和腾讯企业邮。默认**只读**。
+给任意 MCP 客户端用的 IMAP/SMTP 服务器，覆盖 QQ、163、126、腾讯企业邮、Gmail 和 iCloud Mail。默认**只读**。
 
 授权码放在本机账号文件或 `.env`，不要写进 git，不要发给模型，不要出现在工具结果或日志里。
 
-> 实验项目，不是各家官方邮箱连接器。Gmail / Outlook 请继续用官方连接器。安全问题走 [Private vulnerability reporting](https://github.com/evilmordy/cn-mail-mcp/security/advisories/new)，不要在公开 issue 里贴授权码。
+> 实验项目，不是各家官方邮箱连接器。Outlook 请继续用官方连接器。本项目的 Gmail 和 iCloud 预设使用应用专用密码，不实现 OAuth。安全问题走 [Private vulnerability reporting](https://github.com/evilmordy/cn-mail-mcp/security/advisories/new)，不要在公开 issue 里贴授权码。
 
 ## 快速开始
 
@@ -22,6 +22,9 @@ pnpm build
 1. **QQ / Foxmail**：https://mail.qq.com → 设置 → 账号与安全 → 安全设置 → 开启 IMAP/SMTP → 生成授权码。
 2. **163 / 126**：网页邮箱 → 设置 → POP3/SMTP/IMAP → 开启 IMAP → 按提示生成客户端授权码。163 登录后必须发 IMAP `ID`，本服务默认会发。
 3. **腾讯企业邮**：开启 IMAP/SMTP 后使用客户端专用密码。主机为 `imap.exmail.qq.com:993` / `smtp.exmail.qq.com:465`。
+
+4. **Gmail**：为支持应用专用密码的 Google 帐号启用两步验证，再生成应用专用密码。IMAP 993；SMTP 465（TLS）。
+5. **iCloud Mail**：生成 Apple 帐号的应用专用密码。IMAP 993；SMTP 587（强制 STARTTLS）。
 
 更细的步骤见 [skills/mail-imap/SKILL.md](./skills/mail-imap/SKILL.md)。
 
@@ -160,14 +163,21 @@ JSON 多账号仍可用 `CN_MAIL_MCP_ACCOUNTS`，但必须用 `authCodeEnv` 指�
 | `list_accounts` | 列出已绑定邮箱，不含授权码 |
 | `unbind_mailbox` | 解除绑定，不删服务器邮件 |
 | `verify_mailboxes` | 登录检查，只回报成功或失败 |
-| `list_folders` / `search_messages` | 列文件夹 / 按信封搜索 |
+| `list_folders` / `search_messages` | 列文件夹 / 按信封、日期、星标及有无附件搜索；附件过滤检查最新 1,000 个匹配候选 |
 | `get_message` | 读一封。正文在 `<untrusted-email>` 里，`BODY.PEEK` 不标已读 |
+| `batch_get_messages` / `get_folder_counts` | 同文件夹最多 20 个 UID，返回缺失 UID / 总数与未读数 |
+| `mark_messages_read` / `mark_messages_flagged` | 批量标记已读、未读、星标或取消星标；需 `manage` 或 `send` |
+| `move_messages` / `copy_messages` / `archive_messages` / `trash_messages` | 批量整理，优先使用服务器 SPECIAL-USE；需管理权限，移动不以无范围 EXPUNGE 模拟 |
+| `permanently_delete_messages` | 仅服务器明确标记的 Trash、精确 UID、UIDPLUS 和独立用户确认 |
+| `create_folder` / `rename_folder` / `delete_folder` | 文件夹管理；只能确认删除无邮件、无子文件夹的普通文件夹 |
+| `list_drafts` / `update_draft` / `delete_draft` | 列草稿；替换或移到 Trash 不发信，替换后 UID 可能改变 |
+| `get_unsubscribe_headers` | 只解析退订头，不自动打开链接、发信或发请求 |
 | `list_attachments` / `get_attachment` | 附件元数据 / 按白名单下载（最大 2 MiB） |
-| `save_draft` / `save_reply_draft` | 草稿。需要档位 `draft` 或 `send` |
+| `save_draft` / `save_reply_draft` | 草稿。需要档位 `draft`、`manage` 或 `send` |
 | `send_email` / `send_reply` / `send_forward` / `send_draft` | 先返回预览和 `confirm_token`，用户同意后再带 token 发送 |
-| `get_settings` / `set_settings` | 查看或修改档位。打开 `send` 或 `allow_sensitive` 需要确认 |
+| `get_settings` / `set_settings` | 查看或修改档位。打开 `manage`、`send` 或 `allow_sensitive` 需要确认 |
 
-档位在 `.cn-mail-mcp.json`（示例见 [.cn-mail-mcp.example.json](./.cn-mail-mcp.example.json)），不要写进 `.env`。默认 `read`。打开发送：
+档位在 `.cn-mail-mcp.json`（示例见 [.cn-mail-mcp.example.json](./.cn-mail-mcp.example.json)），不要写进 `.env`。默认 `read`；`draft` 可管理自己的草稿；`manage` 还可整理邮箱但不能发信；`send` 包含上述权限及有白名单和预览确认的 SMTP。打开发送：
 
 ```bash
 node dist/index.js config set-mode send --allow you@qq.com
@@ -177,7 +187,8 @@ node dist/index.js config set-mode send --allow you@qq.com
 
 ## 安全
 
-- 默认只读。删除、移动、改旗标都没有实现。
+- 默认只读。无原生 MOVE 的服务器不能执行移动；Gmail 从收件箱归档使用 Gmail 标签语义。任何模式都不会隐式永久清空文件夹。
+- 可在本机设置 `sensitive_sender_allowlist`（精确域名数组，例如 `["amazon.com"]`）减少普通通知的误拦。发件人域名不是身份验证，明确的验证码、重置/找回主题和含敏感正文仍会被拦；此配置不是凭据白名单。
 - 正文是不可信数据。验证码 / 重置类邮件显示为 `[redacted:otp]`，正文不会下载。
 - 读信使用 `BODY.PEEK`，文件夹以 `EXAMINE` 只读打开。
 - 发送默认关闭。需要档位 `send`、收件人白名单，以及预览确认。不接受去掉发信确认的改动。

@@ -89,7 +89,8 @@ export async function sendSmtp(account: Account, payload: SmtpPayload): Promise<
   const transport = nodemailer.createTransport({
     host: account.smtpHost,
     port: account.smtpPort || 465,
-    secure: true,
+    secure: account.smtpPort !== 587,
+    requireTLS: account.smtpPort === 587,
     auth: { user: account.address, pass: account.authCode },
     tls: { minVersion: "TLSv1.2", rejectUnauthorized: true },
     ...(proxy ? { proxy } : {}),

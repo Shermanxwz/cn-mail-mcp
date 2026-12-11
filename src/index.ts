@@ -22,13 +22,13 @@ Usage:
   cn-mail-mcp accounts unbind <account_id>
   cn-mail-mcp setup               交互选择档位
   cn-mail-mcp config show
-  cn-mail-mcp config set-mode read|draft|send [--allow a@b.com]
+  cn-mail-mcp config set-mode read|draft|manage|send [--allow a@b.com]
   cn-mail-mcp config allowlist add|remove|set a@b.com,...
   cn-mail-mcp config allow-sensitive on|off
   cn-mail-mcp config unbind <account_id>
 
 授权码放本机账号文件或 MAIL_AUTH_CODE，不要写入 git、对话或日志。
-档位在 .cn-mail-mcp.json：mode、send_allowlist、allow_sensitive。
+档位在 .cn-mail-mcp.json：mode、send_allowlist、allow_sensitive、sensitive_sender_allowlist。
 `);
 }
 

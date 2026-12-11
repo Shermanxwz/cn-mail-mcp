@@ -18,6 +18,14 @@ describe("send allowlist", () => {
     expect(() => assertRecipientsAllowed(["a@b.com"], [])).toThrow(/send allowlist is empty/);
   });
 
+  it("supports wildcard * to allow any valid address", () => {
+    const list = parseSendAllowlist("*");
+    expect(isAddressAllowed("anyone@example.com", list)).toBe(true);
+    expect(isAddressAllowed("Boss <boss@company.org>", list)).toBe(true);
+    expect(isAddressAllowed("not-an-email", list)).toBe(false);
+    expect(() => assertRecipientsAllowed(["a@b.com", "c@d.org"], list)).not.toThrow();
+  });
+
   it("blocks addresses not on the list", () => {
     expect(() => assertRecipientsAllowed(["hacker@evil.com"], ["me@qq.com"])).toThrow(
       /not on send allowlist/,

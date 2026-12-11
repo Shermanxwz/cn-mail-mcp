@@ -17,6 +17,7 @@ export function isAddressAllowed(address: string, allowlist: string[]): boolean 
   if (!addr.includes("@")) return false;
   const domain = addr.slice(addr.lastIndexOf("@"));
   for (const rule of allowlist) {
+    if (rule === "*") return true;
     if (rule.startsWith("@")) {
       if (domain === rule || addr.endsWith(rule)) return true;
     } else if (addr === rule) {

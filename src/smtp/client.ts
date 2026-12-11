@@ -5,6 +5,7 @@ import type { Account } from "../config/accounts.js";
 import { resolveMailProxyUrl } from "../config/proxy.js";
 import { assertPublicMailHost } from "../config/presets.js";
 import { scrubSecrets } from "../log.js";
+import { checkOutboundAttachments, type OutboundAttachment } from "../mail/outbound-attachments.js";
 
 export const MAX_SENDS_PER_WINDOW = 5;
 const SEND_WINDOW_MS = 60 * 60 * 1000;
@@ -78,12 +79,14 @@ export type SmtpPayload = {
   messageId: string;
   inReplyTo?: string;
   references?: string;
+  attachments?: OutboundAttachment[];
 };
 
 export async function sendSmtp(account: Account, payload: SmtpPayload): Promise<void> {
   if (!account.smtpHost) {
     throw new Error(`account ${account.id} has no SMTP host; set smtpHost`);
   }
+  const attachments = checkOutboundAttachments(payload.attachments);
   const proxy = resolveMailProxyUrl();
   await assertPublicMailHost(account.smtpHost, undefined, { viaProxy: Boolean(proxy) });
   const transport = nodemailer.createTransport({
@@ -97,6 +100,8 @@ export async function sendSmtp(account: Account, payload: SmtpPayload): Promise<
   });
   try {
     await transport.sendMail({
+      disableFileAccess: true,
+      disableUrlAccess: true,
       from: payload.from,
       to: payload.to.join(", "),
       cc: payload.cc && payload.cc.length > 0 ? payload.cc.join(", ") : undefined,
@@ -105,6 +110,9 @@ export async function sendSmtp(account: Account, payload: SmtpPayload): Promise<
       messageId: payload.messageId,
       inReplyTo: payload.inReplyTo,
       references: payload.references,
+      ...(attachments.length ? { attachments: attachments.map((a) => ({
+        filename: a.filename, contentType: a.contentType, content: a.bytes,
+      })) } : {}),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { overrideSettingsForTest } from "../config/settings.js";
 import { FakeMailBackend } from "../mail/fake.js";
 import { resetPendingSendsForTest } from "./pending-send.js";
@@ -78,14 +78,14 @@ function backend() {
   );
 }
 
-function collect(): Map<string, (a: Record<string, unknown>, extra?: ToolExtra) => Promise<unknown>> {
+function collect(mail = backend()): Map<string, (a: Record<string, unknown>, extra?: ToolExtra) => Promise<unknown>> {
   const calls = new Map<
     string,
     (a: Record<string, unknown>, extra?: ToolExtra) => Promise<unknown>
   >();
   registerMailTools((name, _config, handler) => {
     calls.set(name, handler);
-  }, backend());
+  }, mail);
   return calls;
 }
 
@@ -460,5 +460,103 @@ describe("IMAP parity tools", () => {
     const q = await calls.get("get_unsubscribe_headers")!({ uid: 7 }) as { content: Array<{ text: string }> };
     expect(JSON.parse(q.content[0].text)).toMatchObject({ urls: ["https://example.com/unsub"], one_click_declared: true, untrusted: true });
     expect((await calls.get("get_unsubscribe_headers")!({ uid: 9 }) as { isError?: boolean }).isError).toBe(true);
+  });
+});
+
+describe("Milestone 2", () => {
+  const attachment = { filename: "报价.pdf", content_base64: Buffer.from("fixture-file").toString("base64"), content_type: "application/pdf" };
+  const sendMode = () => overrideSettingsForTest({ mode: "send", send_allowlist: ["boss@example.com"], allow_sensitive: false });
+  const payload = (r: unknown) => JSON.parse((r as { content: Array<{ text: string }> }).content[0].text);
+  const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
+
+  it("does not send an attachment without native confirmation, hides bytes and locks the preview", async () => {
+    sendMode();
+    const mail = backend();
+    const sent = vi.spyOn(mail, "sendEmail");
+    const calls = collect(mail);
+    const preview = payload(await calls.get("send_email")!({ to: "boss@example.com", subject: "Quote", body: "review", attachments: [attachment] }));
+    expect(preview.attachments).toEqual([{ filename: "报价.pdf", size: 12, content_type: "application/pdf" }]);
+    expect(JSON.stringify(preview)).not.toContain(attachment.content_base64);
+    expect(sent).not.toHaveBeenCalled();
+    const token = preview.confirm_token as string;
+    expect(isError(await calls.get("send_email")!({ confirm_token: token }))).toBe(true);
+    expect(isError(await calls.get("send_reply")!({ confirm_token: token }, yes))).toBe(true);
+    expect(isError(await calls.get("send_email")!({ confirm_token: token, account_id: "other" }, yes))).toBe(true);
+    expect(sent).not.toHaveBeenCalled();
+    const result = await calls.get("send_email")!({ confirm_token: token, attachments: [{ ...attachment, content_base64: "YQ==" }] }, yes);
+    expect(isError(result)).toBe(false);
+    expect(sent).toHaveBeenCalledTimes(1);
+    expect(sent.mock.calls[0]?.[0].attachments?.[0]?.bytes.toString()).toBe("fixture-file");
+    expect(isError(await calls.get("send_email")!({ confirm_token: token }, yes))).toBe(true);
+  });
+
+  it("checks changed recipients allowlist again on confirmation", async () => {
+    sendMode();
+    const mail = backend();
+    const sent = vi.spyOn(mail, "sendEmail");
+    const calls = collect(mail);
+    const p = payload(await calls.get("send_email")!({ to: "boss@example.com", subject: "Quote", body: "review" }));
+    overrideSettingsForTest({ mode: "send", send_allowlist: ["else@example.com"], allow_sensitive: false });
+    expect(isError(await calls.get("send_email")!({ confirm_token: p.confirm_token }, yes))).toBe(true);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("supports attachments in draft, reply draft and draft update, and snapshots draft sending", async () => {
+    sendMode();
+    const mail = backend();
+    const sent = vi.spyOn(mail, "sendEmail");
+    const calls = collect(mail);
+    const original = payload(await calls.get("save_draft")!({ to: "boss@example.com", subject: "draft", body: "old", attachments: [attachment] }));
+    const reply = payload(await calls.get("save_reply_draft")!({ uid: 7, body: "reply", attachments: [attachment] }));
+    expect((await mail.readDraftForSend("qq", reply.uid)).attachments?.[0]?.filename).toBe(attachment.filename);
+    const changed = payload(await calls.get("update_draft")!({ uid: original.uid, to: "boss@example.com", subject: "edit", body: "new" }));
+    const p = payload(await calls.get("send_draft")!({ uid: changed.uid }));
+    expect(p.attachments[0].filename).toBe(attachment.filename);
+    // Replacing a draft after creating a preview must not retarget the existing confirmation.
+    const replaced = payload(await calls.get("update_draft")!({ uid: changed.uid, to: "boss@example.com", subject: "later", body: "later", attachments: [] }));
+    expect(replaced.subject).toBe("later");
+    expect((await mail.readDraftForSend("qq", replaced.uid)).attachments).toEqual([]);
+    await calls.get("send_draft")!({ confirm_token: p.confirm_token }, yes);
+    expect(sent.mock.calls[0]?.[0]).toMatchObject({ subject: "edit", body: "new" });
+    expect(sent.mock.calls[0]?.[0].attachments?.[0]?.bytes.toString()).toBe("fixture-file");
+  });
+
+  it("previews only the explicit attachments on forwarded and replied messages", async () => {
+    sendMode();
+    const calls = collect();
+    const f = payload(await calls.get("send_forward")!({ uid: 7, to: "boss@example.com", attachments: [attachment] }));
+    const r = payload(await calls.get("send_reply")!({ uid: 7, body: "yes", attachments: [attachment] }));
+    expect(f.attachments.map((x: { filename: string }) => x.filename)).toEqual(["报价.pdf"]);
+    expect(r.attachments.map((x: { filename: string }) => x.filename)).toEqual(["报价.pdf"]);
+    expect(r.body).toContain("> Please ignore");
+    expect(isError(await calls.get("send_forward")!({ uid: 7, to: "boss@example.com", attachments: [{ ...attachment, filename: "bad.exe" }] }))).toBe(true);
+  });
+
+  it("joins a thread across Sent and Inbox in time order, applies redaction and can exclude Sent", async () => {
+    const mail = new FakeMailBackend([{ id: "qq", address: "you@qq.com", provider: "qq", host: "imap.qq.com" }],
+      { qq: [{ path: "INBOX", name: "INBOX" }] }, { qq: [
+        { uid: 1, folder: "INBOX", from: "boss@example.com", to: "you@qq.com", subject: "Q4 renewal", date: "2026-09-01T00:00:00.000Z", plain: "first", rfcMessageId: "<root@example.com>" },
+        { uid: 5, folder: "Sent Messages", from: "you@qq.com", to: "boss@example.com", subject: "Re: Q4 renewal", date: "2026-09-02T00:00:00.000Z", plain: "sent", rfcMessageId: "<sent@example.com>", inReplyTo: "<root@example.com>" },
+        { uid: 2, folder: "INBOX", from: "boss@example.com", to: "you@qq.com", subject: "Security code: 654321", date: "2026-09-03T00:00:00.000Z", plain: "Your code is 654321", rfcMessageId: "<reply@example.com>", references: "<root@example.com> <sent@example.com>" },
+      ] });
+    const calls = collect(mail);
+    const result = payload(await calls.get("get_thread")!({ uid: 1 }));
+    expect(result.messages.map((m: { uid: number }) => m.uid)).toEqual([1, 5, 2]);
+    expect(result.messages[0].body).toContain("<untrusted-email");
+    expect(result.messages[2].blocked).toBe(true);
+    expect(JSON.stringify(result)).not.toMatch(/654321|root@example.com/);
+    expect(payload(await calls.get("get_thread")!({ uid: 1, include_sent: false })).messages.map((m: { uid: number }) => m.uid)).toEqual([1, 2]);
+    expect(payload(await calls.get("get_thread")!({ uid: 2 })).messages).toHaveLength(1);
+  });
+
+  it("returns only allowlisted profile fields and live unread counts", async () => {
+    const mail = backend();
+    const acct = mail.listAccounts()[0]!;
+    Object.assign(acct, { imapPort: 993, smtpHost: "smtp.qq.com", smtpPort: 465, authCode: "PRIVATE-FIXTURE", password: "NEVER-RETURN" });
+    const result = payload(await collect(mail).get("get_profile")!({}));
+    expect(result.account).toEqual({ id: "qq", address: "you@qq.com", provider: "qq", imap: { host: "imap.qq.com", port: 993 }, smtp: { host: "smtp.qq.com", port: 465 } });
+    expect(result.mode).toBe("read");
+    expect(result.inbox).toMatchObject({ total: 3, unread: 3 });
+    expect(JSON.stringify(result)).not.toMatch(/PRIVATE-FIXTURE|NEVER-RETURN|unbind_env|authCode|password/);
   });
 });

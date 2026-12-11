@@ -296,6 +296,9 @@ export function publicAccountView(account: Account): {
   label?: string;
   provider: string;
   host: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
   source: AccountSource;
   unbind_env: string[];
 } {
@@ -305,6 +308,9 @@ export function publicAccountView(account: Account): {
     label: account.label,
     provider: account.preset.provider,
     host: account.host,
+    imapPort: account.port,
+    smtpHost: account.smtpHost,
+    smtpPort: account.smtpPort,
     source: account.source,
     unbind_env: account.source === "env" || account.source === "json" ? [...account.envKeys] : [],
   };

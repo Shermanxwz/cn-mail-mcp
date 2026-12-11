@@ -3,6 +3,9 @@ import { pickBody, truncateBody } from "../sanitize/html.js";
 import { applyBodyGate, assertNotBlocked, redactSearchHit } from "../sanitize/present.js";
 import { messageId, wrapUntrustedEmail } from "../sanitize/untrusted.js";
 import { assertRegularPath, requireSpecialPath, validateIds, validateMailboxPath } from "./manage.js";
+import { selectThread, THREAD_SCAN_PER_FOLDER, type ThreadCandidate } from "./thread.js";
+import { validateOutboundAttachments, type OutboundAttachment } from "./outbound-attachments.js";
+import { specialPath } from "./manage.js";
 import { parseUnsubscribeHeaders } from "./unsubscribe.js";
 import { collectAddresses, replyTargets } from "./compose.js";
 import {
@@ -25,6 +28,7 @@ import type {
   OutboundResult,
   ReplyInput,
   SearchQuery,
+  ThreadResult,
 } from "./types.js";
 
 export type FakeMessage = {
@@ -38,6 +42,8 @@ export type FakeMessage = {
   plain?: string;
   html?: string;
   rfcMessageId?: string;
+  inReplyTo?: string;
+  references?: string;
   replyTo?: string;
   seen?: boolean;
   flagged?: boolean;
@@ -149,10 +155,31 @@ export class FakeMailBackend implements MailBackend {
         attachments,
         rfcMessageId: msg.rfcMessageId,
         replyTo: msg.replyTo,
-        references: msg.rfcMessageId,
+        inReplyTo: msg.inReplyTo,
+        references: msg.references ?? msg.rfcMessageId,
       },
       accountId,
     );
+  }
+
+  async getThread(accountId: string, folder: string, uid: number, includeSent: boolean, limit: number): Promise<ThreadResult> {
+    const account = this.requireAccount(accountId);
+    const original = await this.getMessage(accountId, folder, uid);
+    if (original.blocked) return { messages: [original], folders: [folder] };
+    const sent = includeSent ? specialPath(account.provider, await this.listFolders(accountId), "\\Sent") : undefined;
+    const folders = sent && sent !== folder ? [folder, sent] : [folder];
+    const rows = this.messages[accountId] ?? [];
+    const scan = folders.flatMap((path) => rows.filter((m) => m.folder === path).sort((a, b) => b.uid - a.uid).slice(0, THREAD_SCAN_PER_FOLDER));
+    const start = rows.find((m) => m.uid === uid && m.folder === folder);
+    if (!start) throw new Error("anchor message not found");
+    if (!scan.includes(start)) scan.push(start);
+    function candidate(msg: FakeMessage): ThreadCandidate {
+      return { uid: msg.uid, folder: msg.folder, date: msg.date, subject: msg.subject, messageId: msg.rfcMessageId,
+        inReplyTo: msg.inReplyTo, references: msg.references, participants: [msg.from, msg.to, msg.cc].flatMap((value) => { try { return collectAddresses(value); } catch { return []; } }) };
+    }
+    const selected = selectThread(candidate(start), scan.map(candidate), limit);
+    const messages = await Promise.all(selected.map((m) => this.getMessage(accountId, m.folder, m.uid)));
+    return { messages, folders };
   }
 
   private async requireFolder(accountId: string, path: string): Promise<void> {
@@ -262,9 +289,10 @@ export class FakeMailBackend implements MailBackend {
 
   async updateDraft(input: ComposeInput, uid: number): Promise<OutboundResult> {
     const folder = (await this.listDrafts(input.accountId, 1)).folder;
-    await this.selected(input.accountId, folder, [uid]);
+    const [draft] = await this.selected(input.accountId, folder, [uid]);
+    assertNotBlocked(await this.getMessage(input.accountId, folder, uid), "update");
     requireSpecialPath(this.requireAccount(input.accountId).provider, await this.listFolders(input.accountId), "\\Trash");
-    const next = await this.saveDraft(input);
+    const next = await this.saveDraft({ ...input, attachments: input.attachments ?? draft?.attachments, inReplyTo: draft?.inReplyTo, references: draft?.references });
     await this.transfer(input.accountId, folder, [uid], "trash");
     return next;
   }
@@ -306,7 +334,7 @@ export class FakeMailBackend implements MailBackend {
   }
 
   async saveDraft(input: ComposeInput): Promise<OutboundResult> {
-    return this.putDraft(input.accountId, input.to, input.cc ?? [], input.subject, input.body);
+    return this.putDraft(input.accountId, input.to, input.cc ?? [], input.subject, input.body, input.attachments, input.inReplyTo, input.references);
   }
 
   async saveReplyDraft(input: ReplyInput): Promise<OutboundResult> {
@@ -322,11 +350,11 @@ export class FakeMailBackend implements MailBackend {
       replyAll: input.replyAll === true,
     });
     const body = `${input.body.trim()}\n\n${quoteOriginal(orig.from, orig.date, orig.body)}`;
-    return this.putDraft(input.accountId, targets.to, targets.cc, replySubject(orig.subject), body);
+    return this.putDraft(input.accountId, targets.to, targets.cc, replySubject(orig.subject), body, input.attachments, orig.rfcMessageId, orig.references);
   }
 
   async sendEmail(input: ComposeInput): Promise<OutboundResult> {
-    return this.recordSend(input.accountId, input.to, input.cc ?? [], input.subject, input.body);
+    return this.recordSend(input.accountId, input.to, input.cc ?? [], input.subject, input.body, input.attachments);
   }
 
   async sendReply(input: ReplyInput): Promise<OutboundResult> {
@@ -342,7 +370,7 @@ export class FakeMailBackend implements MailBackend {
       replyAll: input.replyAll === true,
     });
     const body = `${input.body.trim()}\n\n${quoteOriginal(orig.from, orig.date, orig.body)}`;
-    return this.recordSend(input.accountId, targets.to, targets.cc, replySubject(orig.subject), body);
+    return this.recordSend(input.accountId, targets.to, targets.cc, replySubject(orig.subject), body, input.attachments);
   }
 
   async sendForward(input: ForwardInput): Promise<OutboundResult> {
@@ -356,17 +384,23 @@ export class FakeMailBackend implements MailBackend {
       input.cc ?? [],
       forwardSubject(orig.subject),
       body,
+      input.attachments,
     );
   }
 
-  async sendDraft(accountId: string, uid: number): Promise<OutboundResult> {
+  async readDraftForSend(accountId: string, uid: number): Promise<ComposeInput> {
     const { folder } = await this.listDrafts(accountId, 1);
     const orig = await this.getMessage(accountId, folder, uid);
     assertNotBlocked(orig, "send");
+    if (orig.truncated) throw new Error("draft body was truncated; edit or send it in your mail client");
     const to = collectAddresses(orig.to);
     const cc = collectAddresses(orig.cc);
-    if (to.length === 0) throw new Error("draft has no To header");
-    return this.recordSend(accountId, to, cc, orig.subject || "(no subject)", orig.body);
+    if (!to.length) throw new Error("draft has no To header");
+    const [draft] = await this.selected(accountId, folder, [uid]);
+    const attachments = draft?.attachments?.map(({ filename, contentType, bytes }) => ({ filename, contentType, bytes: Buffer.from(bytes) })) ?? [];
+    validateOutboundAttachments(attachments);
+    return { accountId, to, cc, subject: orig.subject || "(no subject)", body: orig.body, attachments,
+      inReplyTo: orig.inReplyTo, references: orig.references };
   }
 
   private requireAccount(id: string): AccountInfo {
@@ -386,9 +420,13 @@ export class FakeMailBackend implements MailBackend {
     cc: string[],
     subject: string,
     body: string,
+    attachments?: OutboundAttachment[],
+    inReplyTo?: string,
+    references?: string,
   ): OutboundResult {
     this.requireAccount(accountId);
     assertComposeBody(body);
+    if (attachments) validateOutboundAttachments(attachments);
     const folder = requireSpecialPath(this.requireAccount(accountId).provider, this.folders[accountId] ?? [], "\\Drafts");
     const uid = this.allocateUid(accountId);
     const mid = generateMessageId("qq.com");
@@ -402,6 +440,9 @@ export class FakeMailBackend implements MailBackend {
       subject,
       plain: body,
       rfcMessageId: mid,
+      inReplyTo,
+      references,
+      attachments: attachments?.map((a, idx) => ({ ...a, bytes: Buffer.from(a.bytes), part: String(idx + 2) })),
     });
     return { folder, uid, messageId: mid, to, cc, subject };
   }
@@ -412,9 +453,11 @@ export class FakeMailBackend implements MailBackend {
     cc: string[],
     subject: string,
     body: string,
+    attachments?: OutboundAttachment[],
   ): OutboundResult {
     this.requireAccount(accountId);
     assertComposeBody(body);
+    if (attachments) validateOutboundAttachments(attachments);
     const result: OutboundResult = {
       messageId: generateMessageId("qq.com"),
       to,

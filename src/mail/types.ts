@@ -1,3 +1,4 @@
+import type { OutboundAttachment } from "./outbound-attachments.js";
 import type { SensitiveClass } from "../sanitize/sensitive.js";
 
 export type AccountInfo = {
@@ -5,6 +6,9 @@ export type AccountInfo = {
   address: string;
   provider: string;
   host: string;
+  imapPort?: number;
+  smtpHost?: string;
+  smtpPort?: number;
   unbind_env?: string[];
 };
 
@@ -74,6 +78,9 @@ export type ComposeInput = {
   cc?: string[];
   subject: string;
   body: string;
+  attachments?: OutboundAttachment[];
+  inReplyTo?: string;
+  references?: string;
 };
 
 export type ReplyInput = {
@@ -82,6 +89,7 @@ export type ReplyInput = {
   uid: number;
   body: string;
   replyAll?: boolean;
+  attachments?: OutboundAttachment[];
 };
 
 export type ForwardInput = {
@@ -91,6 +99,7 @@ export type ForwardInput = {
   to: string[];
   cc?: string[];
   comment?: string;
+  attachments?: OutboundAttachment[];
 };
 
 export type OutboundResult = {
@@ -101,6 +110,11 @@ export type OutboundResult = {
   cc: string[];
   subject: string;
   sentCopied?: boolean;
+};
+
+export type ThreadResult = {
+  messages: MessageBody[];
+  folders: string[];
 };
 
 export type MessageChanges = {
@@ -119,6 +133,7 @@ export type MailBackend = {
   listFolders(accountId: string): Promise<FolderInfo[]>;
   search(query: SearchQuery): Promise<MessageMeta[]>;
   getMessage(accountId: string, folder: string, uid: number): Promise<MessageBody>;
+  getThread(accountId: string, folder: string, uid: number, includeSent: boolean, limit: number): Promise<ThreadResult>;
   batchGetMessages(accountId: string, folder: string, uids: number[]): Promise<{ messages: MessageBody[]; missing: number[] }>;
   folderCounts(accountId: string, folder: string): Promise<{ total: number; unread: number }>;
   setFlag(accountId: string, folder: string, uids: number[], flag: "\\Seen" | "\\Flagged", value: boolean): Promise<MessageChanges>;
@@ -144,5 +159,5 @@ export type MailBackend = {
   sendEmail(input: ComposeInput): Promise<OutboundResult>;
   sendReply(input: ReplyInput): Promise<OutboundResult>;
   sendForward(input: ForwardInput): Promise<OutboundResult>;
-  sendDraft(accountId: string, uid: number): Promise<OutboundResult>;
+  readDraftForSend(accountId: string, uid: number): Promise<ComposeInput>;
 };

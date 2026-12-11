@@ -56,6 +56,20 @@ node dist/index.js accounts list
 node dist/index.js --check
 ```
 
+### 七种服务商预设
+
+| 预设 | IMAP（TLS） | SMTP |
+|---|---|---|
+| QQ | imap.qq.com:993 | smtp.qq.com:465（TLS） |
+| Foxmail | imap.qq.com:993 | smtp.qq.com:465（TLS） |
+| 163 | imap.163.com:993 | smtp.163.com:465（TLS，IMAP 登录保留 ID 握手） |
+| 126 | imap.126.com:993 | smtp.126.com:465（TLS） |
+| 腾讯企业邮 | imap.exmail.qq.com:993 | smtp.exmail.qq.com:465（TLS） |
+| iCloud | imap.mail.me.com:993 | smtp.mail.me.com:587（强制 STARTTLS，应用专用密码） |
+| Gmail | imap.gmail.com:993 | smtp.gmail.com:465（TLS，应用专用密码） |
+
+企业自有域名可显式选 `exmail`；其他服务可用本机自定义配置。账号授权码不放入客户端的 stdio 配置。
+
 ## 客户端配置
 
 把 `/ABS/PATH/cn-mail-mcp` 换成仓库绝对路径。配置里不要写授权码。
@@ -164,6 +178,7 @@ JSON 多账号仍可用 `CN_MAIL_MCP_ACCOUNTS`，但必须用 `authCodeEnv` 指�
 | `unbind_mailbox` | 解除绑定，不删服务器邮件 |
 | `verify_mailboxes` | 登录检查，只回报成功或失败 |
 | `list_folders` / `search_messages` | 列文件夹 / 按信封、日期、星标及有无附件搜索；附件过滤检查最新 1,000 个匹配候选 |
+| `get_thread` / `get_profile` | 读取选定 UID 的会话 / 查看当前账号公开连接信息、权限和文件夹计数 |
 | `get_message` | 读一封。正文在 `<untrusted-email>` 里，`BODY.PEEK` 不标已读 |
 | `batch_get_messages` / `get_folder_counts` | 同文件夹最多 20 个 UID，返回缺失 UID / 总数与未读数 |
 | `mark_messages_read` / `mark_messages_flagged` | 批量标记已读、未读、星标或取消星标；需 `manage` 或 `send` |
@@ -184,6 +199,14 @@ node dist/index.js config set-mode send --allow you@qq.com
 ```
 
 或让助手调用 `set_settings`。`mode=send` 必须带非空白名单，并且先经过用户可见的确认。第一次 `send_*` 不发信，只给出预览；用户明确同意后，第二次调用才带 `confirm_token` 走 SMTP。
+
+### 附件与会话
+
+`save_draft`、`save_reply_draft`、`update_draft`、`send_email`、`send_reply`、`send_forward` 接受可选的 `attachments` 数组；每项格式为 `{ "filename": "报价.pdf", "content_base64": "...", "content_type": "application/pdf" }`。最多 5 个，解码后合计最多 **10 MiB**；要求标准 base64，拒绝绝对或相对路径、控制字符、危险扩展名和不匹配的 MIME 类型。更新草稿时不传附件会保留旧附件；传空数组会清空附件。转发不会自动附带原邮件附件。
+
+发送预览只列文件名、大小和类型，不回显 base64。令牌绑定账号、操作和预览快照，重新检查收件人白名单；含附件的 SMTP 发送还需要客户端弹出确认卡（不支持时不发）。`send_draft` 预览既有附件，确认后发送当时的快照。
+
+`get_thread` 默认返回最多 20 封，按时间正序，可选择同时查 Sent。每个文件夹最多检查最近 200 封，旧锚点按 UID 精确查；优先用 RFC 邮件引用链，缺少引用时用受限主题与参与者匹配，不承诺全邮箱历史。正文不标已读，仍带不可信邮件包装并执行敏感内容过滤。`get_profile` 只返回公开连接字段和最多 20 个文件夹计数，不返回凭据或配置文件。
 
 ## 安全
 

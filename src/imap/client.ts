@@ -6,6 +6,9 @@ import { assertPublicMailHost, type SpecialFolderUse } from "../config/presets.j
 import { logError, logInfo, logWarn, scrubSecrets } from "../log.js";
 import { collectAddresses, replyTargets } from "../mail/compose.js";
 import { assertRegularPath, requireSpecialPath, specialPath, validateIds, validateMailboxPath } from "../mail/manage.js";
+import { MAX_OUTBOUND_BYTES, MAX_OUTBOUND_FILES, validateOutboundAttachments, type OutboundAttachment } from "../mail/outbound-attachments.js";
+import { selectThread, type ThreadCandidate } from "../mail/thread.js";
+import { collectThreadCandidates } from "./thread.js";
 import { parseUnsubscribeHeaders } from "../mail/unsubscribe.js";
 import { attachmentNodes, textParts, type MimeNode } from "../mail/mime.js";
 import {
@@ -29,6 +32,7 @@ import type {
   OutboundResult,
   ReplyInput,
   SearchQuery,
+  ThreadResult,
 } from "../mail/types.js";
 import { assertAttachmentAllowed, MAX_ATTACHMENT_BYTES } from "../sanitize/attachments.js";
 import { DEFAULT_BODY_LIMIT, pickBody, truncateBody } from "../sanitize/html.js";
@@ -300,19 +304,24 @@ export class ImapMailBackend implements MailBackend {
     const parts = textParts(structure);
     let plain: string | undefined;
     let html: string | undefined;
+    let downloadClipped = false;
     if (parts.plain) {
       const downloaded = await client.download(String(uid), parts.plain.part, {
         uid: true,
         maxBytes: DEFAULT_BODY_LIMIT + 1,
       });
-      plain = await streamToString(downloaded.content, DEFAULT_BODY_LIMIT + 1);
+      const bytes = await streamToBuffer(downloaded.content, DEFAULT_BODY_LIMIT + 1);
+      downloadClipped ||= bytes.length > DEFAULT_BODY_LIMIT;
+      plain = bytes.subarray(0, DEFAULT_BODY_LIMIT).toString("utf8");
     }
     if (parts.html) {
       const downloaded = await client.download(String(uid), parts.html.part, {
         uid: true,
         maxBytes: DEFAULT_BODY_LIMIT + 1,
       });
-      html = await streamToString(downloaded.content, DEFAULT_BODY_LIMIT + 1);
+      const bytes = await streamToBuffer(downloaded.content, DEFAULT_BODY_LIMIT + 1);
+      downloadClipped ||= bytes.length > DEFAULT_BODY_LIMIT;
+      html = bytes.subarray(0, DEFAULT_BODY_LIMIT).toString("utf8");
     }
     const picked = pickBody(plain, html);
     const { text, truncated } = truncateBody(picked);
@@ -336,7 +345,7 @@ export class ImapMailBackend implements MailBackend {
         date,
         subject: fullEnv?.subject,
         body: text,
-        truncated,
+        truncated: truncated || downloadClipped,
         wrapped: wrapUntrustedEmail(id, text),
         attachments,
         rfcMessageId,
@@ -346,6 +355,47 @@ export class ImapMailBackend implements MailBackend {
       },
       accountId,
     );
+  }
+
+  async getThread(accountId: string, folder: string, uid: number, includeSent: boolean, limit: number): Promise<ThreadResult> {
+    const account = this.account(accountId);
+    const original = await this.getMessage(accountId, folder, uid);
+    if (original.blocked) return { messages: [original], folders: [folder] };
+    const folders = [folder];
+    if (includeSent) {
+      const sent = await this.withConnection(account, async (client) =>
+        specialPath(account.preset.provider, await client.list(), "\\Sent"),
+      );
+      if (sent && sent !== folder) folders.push(sent);
+    }
+    const candidates: ThreadCandidate[] = [];
+    for (const path of folders) {
+      candidates.push(...await this.withMailbox(account, path, (client) =>
+        collectThreadCandidates(client, path, path === folder ? uid : undefined),
+      ));
+    }
+    const anchor = candidates.find((m) => m.uid === uid && m.folder === folder);
+    if (!anchor) throw new Error("anchor message no longer exists in the folder");
+    const selected = selectThread(anchor, candidates, limit);
+    const byFolder = new Map<string, Map<number, MessageBody>>();
+    for (const path of folders) {
+      const ids = selected.filter((m) => m.folder === path && !(m.folder === folder && m.uid === uid)).map((m) => m.uid);
+      if (!ids.length) continue;
+      const map = new Map<number, MessageBody>();
+      // Reuse one read-only lock per folder, even when thread limit exceeds batch-tool limit.
+      await this.withMailbox(account, path, async (client) => {
+        for (const id of ids) {
+          const msg = await this.readMessage(client, accountId, path, id);
+          if (msg) map.set(msg.uid, msg);
+        }
+      });
+      byFolder.set(path, map);
+    }
+    const messages = selected.flatMap((m) => {
+      const row = m.folder === folder && m.uid === uid ? original : byFolder.get(m.folder)?.get(m.uid);
+      return row ? [row] : [];
+    });
+    return { messages, folders };
   }
 
   async batchGetMessages(accountId: string, folder: string, uids: number[]): Promise<{ messages: MessageBody[]; missing: number[] }> {
@@ -489,7 +539,12 @@ export class ImapMailBackend implements MailBackend {
         throw new Error("updating requires native UID MOVE and an identifiable new draft");
       }
       const mid = generateMessageId(domainOfAddress(account.address));
-      const raw = buildRfc822({ ...input, from: account.address, messageId: mid });
+      const draft = await this.readMessage(client, account.id, folder, uid);
+      if (!draft) throw new Error("original draft no longer exists");
+      assertNotBlocked(draft, "update");
+      const attachments = input.attachments ?? await this.readDraftAttachments(client, uid, draft.attachments);
+      const raw = buildRfc822({ ...input, attachments, from: account.address, messageId: mid,
+        inReplyTo: draft.inReplyTo, references: draft.references });
       const result = await client.append(folder, raw, ["\\Draft"]);
       if (!result || !result.uid || result.uid === uid) throw new Error("new draft UID not confirmed; original kept, check Drafts before retrying");
       try {
@@ -605,10 +660,11 @@ export class ImapMailBackend implements MailBackend {
       cc: input.cc,
       subject: input.subject,
       body: input.body,
+      attachments: input.attachments,
       messageId: messageIdHdr,
     });
     const { uid, path } = await this.appendRaw(account, "\\Drafts", raw, ["\\Draft"]);
-    logInfo("mail.draft_saved", { accountId: account.id, to: input.to, subject: input.subject, uid });
+    logInfo("mail.draft_saved", { accountId: account.id, uid });
     return {
       folder: path,
       uid,
@@ -641,12 +697,13 @@ export class ImapMailBackend implements MailBackend {
       cc: targets.cc,
       subject,
       body,
+      attachments: input.attachments,
       messageId: messageIdHdr,
       inReplyTo: orig.rfcMessageId,
       references: orig.references || orig.rfcMessageId,
     });
     const { uid, path } = await this.appendRaw(account, "\\Drafts", raw, ["\\Draft"]);
-    logInfo("mail.draft_saved", { accountId: account.id, to: targets.to, subject, uid, replyToUid: input.uid });
+    logInfo("mail.draft_saved", { accountId: account.id, uid, replyToUid: input.uid });
     return { folder: path, uid, messageId: messageIdHdr, to: targets.to, cc: targets.cc, subject };
   }
 
@@ -656,6 +713,9 @@ export class ImapMailBackend implements MailBackend {
       cc: input.cc ?? [],
       subject: input.subject,
       body: input.body,
+      attachments: input.attachments,
+      inReplyTo: input.inReplyTo,
+      references: input.references,
     });
   }
 
@@ -677,6 +737,7 @@ export class ImapMailBackend implements MailBackend {
       cc: targets.cc,
       subject: replySubject(orig.subject),
       body,
+      attachments: input.attachments,
       inReplyTo: orig.rfcMessageId,
       references: orig.references || orig.rfcMessageId,
     });
@@ -692,25 +753,42 @@ export class ImapMailBackend implements MailBackend {
       cc: input.cc ?? [],
       subject: forwardSubject(orig.subject),
       body,
+      attachments: input.attachments,
     });
   }
 
-  async sendDraft(accountId: string, uid: number): Promise<OutboundResult> {
+  async readDraftForSend(accountId: string, uid: number): Promise<ComposeInput> {
     const account = this.account(accountId);
-    const draftsPath = await this.withConnection(account, (c) => this.specialUsePath(c, account, "\\Drafts"));
-    const orig = await this.getMessage(accountId, draftsPath, uid);
-    assertNotBlocked(orig, "send");
-    const to = collectAddresses(orig.to);
-    const cc = collectAddresses(orig.cc);
-    if (to.length === 0) throw new Error("draft has no To header");
-    return this.deliver(accountId, {
-      to,
-      cc,
-      subject: orig.subject || "(no subject)",
-      body: orig.body,
-      inReplyTo: orig.inReplyTo,
-      references: orig.references,
+    const folder = await this.withConnection(account, (c) => this.specialUsePath(c, account, "\\Drafts"));
+    return this.withMailbox(account, folder, async (client) => {
+      const existing = await client.fetchOne(String(uid), { flags: true }, { uid: true });
+      if (!existing || !existing.flags?.has("\\Draft")) throw new Error("draft not found");
+      const draft = await this.readMessage(client, accountId, folder, uid);
+      if (!draft) throw new Error("draft not found");
+      assertNotBlocked(draft, "send");
+      if (draft.truncated) throw new Error("draft body was truncated; edit or send it in your mail client");
+      const to = collectAddresses(draft.to);
+      const cc = collectAddresses(draft.cc);
+      if (!to.length) throw new Error("draft has no To header");
+      const attachments = await this.readDraftAttachments(client, uid, draft.attachments);
+      return { accountId, to, cc, subject: draft.subject || "(no subject)", body: draft.body,
+        inReplyTo: draft.inReplyTo, references: draft.references, attachments };
     });
+  }
+
+  private async readDraftAttachments(client: ImapFlow, uid: number, parts: AttachmentMeta[]): Promise<OutboundAttachment[]> {
+    if (parts.length > MAX_OUTBOUND_FILES) throw new Error("draft has too many attachments");
+    const attachments: OutboundAttachment[] = [];
+    let remaining = MAX_OUTBOUND_BYTES;
+    for (const part of parts) {
+      validateOutboundAttachments([{ filename: part.filename, contentType: part.contentType, bytes: Buffer.alloc(0) }]);
+      const downloaded = await client.download(String(uid), part.part, { uid: true, maxBytes: remaining + 1 });
+      const bytes = await streamToBuffer(downloaded.content, remaining);
+      remaining -= bytes.length;
+      attachments.push({ filename: part.filename, contentType: part.contentType, bytes });
+    }
+    validateOutboundAttachments(attachments);
+    return attachments;
   }
 
   private async deliver(
@@ -722,6 +800,7 @@ export class ImapMailBackend implements MailBackend {
       body: string;
       inReplyTo?: string;
       references?: string;
+      attachments?: OutboundAttachment[];
     },
   ): Promise<OutboundResult> {
     const account = this.account(accountId);
@@ -736,12 +815,10 @@ export class ImapMailBackend implements MailBackend {
       messageId: messageIdHdr,
       inReplyTo: payload.inReplyTo,
       references: payload.references,
+      attachments: payload.attachments,
     });
     logInfo("mail.sent", {
       accountId: account.id,
-      to: payload.to,
-      cc: payload.cc,
-      subject: payload.subject,
       messageId: messageIdHdr,
     });
     let sentCopied = false;
@@ -755,6 +832,7 @@ export class ImapMailBackend implements MailBackend {
         messageId: messageIdHdr,
         inReplyTo: payload.inReplyTo,
         references: payload.references,
+        attachments: payload.attachments,
       });
       await this.appendRaw(account, "\\Sent", raw, ["\\Seen"]);
       sentCopied = true;
@@ -798,8 +876,4 @@ async function streamToBuffer(stream: NodeJS.ReadableStream, maxBytes?: number):
     chunks.push(buf);
   }
   return Buffer.concat(chunks);
-}
-
-async function streamToString(stream: NodeJS.ReadableStream, maxBytes?: number): Promise<string> {
-  return (await streamToBuffer(stream, maxBytes)).toString("utf8");
 }

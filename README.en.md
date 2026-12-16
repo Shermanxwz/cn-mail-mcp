@@ -2,13 +2,13 @@
 
 # cn-mail-mcp
 
-Search multiple mailboxes, read conversation threads, inspect attachments and draft replies in an MCP client that supports stdio. The server connects over IMAP and SMTP. **New accounts start read-only.** Enable drafting, mailbox management or sending when you need them.
+Search multiple mailboxes, read conversation threads, inspect attachments and draft replies in an MCP client that supports stdio. The server connects over IMAP and SMTP. **The server starts in read-only mode by default.** Enable drafting, mailbox management or sending when you need them.
 
 **Source version 0.2.0** includes 35 tools and seven presets for QQ, Foxmail, 163, 126, Tencent Exmail, Gmail and iCloud Mail. You can also configure custom servers. Building from this repository requires Node.js 22 or later and pnpm.
 
 - **First connection**　Build the project and follow the [mailbox setup guide](docs/onboarding.md). Enter the app password or authorization code on the local setup page or in your terminal. Keep it out of chat and MCP client configuration.
 - **Sending**　Review recipients, message text and attachments before confirming delivery. The `send_allowlist` accepts individual addresses, domains such as `@example.com` and the wildcard `*`. The wildcard allows any recipient. Each send still requires confirmation.
-- **Project and support**　This experimental community version builds on [upstream cn-mail-mcp](https://github.com/evilmordy/cn-mail-mcp). [Report vulnerabilities privately](https://github.com/Shermanxwz/cn-mail-mcp/security/advisories/new) and omit account details and mail content from public issues.
+- **Project and support**　This experimental community version builds on [upstream cn-mail-mcp](https://github.com/evilmordy/cn-mail-mcp). Follow the [security reporting guide](SECURITY.md) to contact the maintainer. Keep messages, account details and vulnerability reports out of public issues.
 
 ---
 
@@ -98,7 +98,7 @@ node dist/index.js config set-mode send --allow reader@example.com
 
 ## Security Invariants
 
-- **OTP & Password-Reset Blocking**: Envelopes are inspected before downloading bodies; verification codes and reset emails appear as `[redacted:otp]` and their bodies are never fetched (use `sensitive_sender_allowlist` to reduce false positives on benign notifications from trusted domains).
+- **Verification codes and password resets**　By default, the server checks the envelope first. If it detects a verification code, password reset or account recovery message, it masks the subject in search results and skips downloading the body. Some sensitive content can only be identified after the body is read. `sensitive_sender_allowlist` adjusts one sender rule. Enabling `allow_sensitive` disables both classification steps.
 - **Untrusted Content Isolation**: Message bodies are converted to plain text, wrapped in `<untrusted-email>`, and tagged with `untrusted: true`.
 - **Outbound Attachment Guardrails**: `save_*`, `update_draft`, and `send_*` accept up to 5 attachments (≤ 10 MiB total decoded), validating strict Base64, MIME match, and safe extensions; sending with attachments requires an interactive client confirmation card, and forwarding never auto-attaches original files.
 - **Anti-SSRF & Proxy Boundaries**: Rejects private/loopback/cloud-metadata mail hosts; optional loopback HTTP CONNECT proxy is configurable strictly via `CN_MAIL_MCP_MAIL_PROXY` (or `CN_MAIL_MCP_IMAP_PROXY`) env vars.

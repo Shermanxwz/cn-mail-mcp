@@ -2,13 +2,13 @@
 
 # cn-mail-mcp
 
-在支持 stdio 的 MCP 客户端里检索多个邮箱、阅读完整会话、查看附件或拟写回复。连接使用 IMAP 和 SMTP，**新账号默认只读**。可以先检索邮件，再按需开放草稿、整理或发信权限。
+在支持 stdio 的 MCP 客户端里检索多个邮箱、阅读完整会话、查看附件或拟写回复。连接使用 IMAP 和 SMTP，**服务默认以只读模式运行**。可以先检索邮件，再按需开放草稿、整理或发信权限。
 
 **当前源码版本 0.2.0** 提供 35 个工具，内置 QQ、Foxmail、163、126、腾讯企业邮、Gmail 和 iCloud Mail 七套预设，也可填写自定义服务器。运行需要 Node.js 22 或更高版本及 pnpm。
 
 - **首次使用**　从本仓库构建后，按[绑定指南](docs/onboarding.md)添加邮箱。仅在本机绑定页面或终端输入应用专用密码或授权码，避免粘贴到对话和客户端配置中。
 - **发送邮件**　先看收件人、正文和附件清单，再确认发送。`send_allowlist` 可填写具体地址、`@example.com` 这样的域名或 `*`。星号允许任意收件人，仍需单独确认发送。
-- **项目与反馈**　这是基于 [cn-mail-mcp 上游项目](https://github.com/evilmordy/cn-mail-mcp) 的实验性社区版本。请通过[私密渠道报告漏洞](https://github.com/Shermanxwz/cn-mail-mcp/security/advisories/new)，公开问题中请隐去邮件和账号信息。
+- **项目与反馈**　这是基于 [cn-mail-mcp 上游项目](https://github.com/evilmordy/cn-mail-mcp) 的实验性社区版本。发现漏洞时请按[安全反馈说明](SECURITY.md)联系维护者。请勿在公开问题中粘贴邮件、账号或漏洞细节。
 
 ---
 
@@ -98,7 +98,7 @@ node dist/index.js config set-mode send --allow reader@example.com
 
 ## 核心安全不变式
 
-- **验证码 / 密码重置拦截**：先查信封再下载正文，OTP/找回类邮件显示为 `[redacted:otp]` 且不下载正文；可通过 `sensitive_sender_allowlist` 减少可信域名的普通通知误拦。
+- **验证码与密码重置邮件**　默认先检查邮件信封。若识别出验证码、密码重置或账号找回邮件，搜索结果会隐藏主题，服务会跳过正文下载。某些内容要在读取正文后才能识别。`sensitive_sender_allowlist` 仅调整部分发件人规则。开启 `allow_sensitive` 会关闭这两层分类。
 - **不可信内容隔离**：正文统一转为纯文本并包裹在 `<untrusted-email>` 中，同时标记 `untrusted: true`。
 - **出站附件安全**：`save_*` / `update_draft` / `send_*` 支持最多 5 个附件（合计 ≤ 10 MiB），严格校验标准 Base64、MIME 匹配与危险扩展名；含附件发信需客户端交互确认卡，转发不自动附带原邮件附件。
 - **防 SSRF 与代理边界**：默认拒绝私网/回环/云元数据主机；可选回环 HTTP CONNECT 代理仅允许通过环境变量 `CN_MAIL_MCP_MAIL_PROXY`（或 `CN_MAIL_MCP_IMAP_PROXY`）配置。

@@ -1,7 +1,7 @@
 {
   "name": "cn-mail-mcp",
   "version": "0.2.0",
-  "description": "IMAP/SMTP MCP server for QQ, 163, 126, and Tencent exmail. Read-only by default.",
+  "description": "在 MCP 客户端中管理多个 IMAP/SMTP 邮箱，默认只读。 | Manage multiple IMAP/SMTP accounts from an MCP client. Read-only by default.",
   "type": "module",
   "packageManager": "pnpm@11.8.0",
   "engines": {
@@ -12,11 +12,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/evilmordy/cn-mail-mcp.git"
+    "url": "git+https://github.com/Shermanxwz/cn-mail-mcp.git"
   },
-  "homepage": "https://github.com/evilmordy/cn-mail-mcp",
+  "homepage": "https://github.com/Shermanxwz/cn-mail-mcp",
   "bugs": {
-    "url": "https://github.com/evilmordy/cn-mail-mcp/issues"
+    "url": "https://github.com/Shermanxwz/cn-mail-mcp/issues"
   },
   "main": "./dist/index.js",
   "files": [

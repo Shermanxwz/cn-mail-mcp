@@ -4,14 +4,18 @@ cn-mail-mcp 是面向任意 MCP 客户端的 IMAP/SMTP 服务。默认权限是*
 
 ## 报告漏洞
 
-使用 GitHub **Private vulnerability reporting**（Security → Report a vulnerability）。凭据泄漏、导致发信的注入、附件路径穿越，不要开公开 issue，也不要贴授权码。
+如果仓库的 **Security** 页面提供 **Report a vulnerability**，请通过该入口私下报告。若没有该入口，请仅在公开 issue 中请求维护者提供私密联系方式。请勿公开邮件内容、账号、复现步骤或日志。任何渠道都不需要真实授权码。
+
+### Reporting a vulnerability
+
+If the **Security** tab offers **Report a vulnerability**, use that private channel. Otherwise, open an issue asking only for a private way to contact the maintainer. Keep email content, account details, reproduction steps and logs out of public issues. Never include real credentials.
 
 ## 不变式
 
 1. 默认档位是 `read`（`.cn-mail-mcp.json`）。`draft`、`manage` 和 `send` 要通过 `set_settings` 或 `cn-mail-mcp config` 显式打开。永久删除需要独立确认，仅限服务器标记的 Trash 与明确 UID，且要求 UIDPLUS；无客户端确认时拒绝。
 2. `send` 存在设置文件里（`mode` + `send_allowlist`），不在 `.env`。收件人由代码检查。通过 `set_settings` 打开 send 必须有非空白名单，并且先经过 elicitation 确认。`CN_MAIL_MCP_ACCOUNTS` JSON 必须使用 `authCodeEnv`，不能内联 `authCode`。
 3. SMTP 在服务器代码里分两步：第一次 `send_*` 只保存一次性 `confirm_token` 并返回预览，不连接 SMTP。第二次带上该 token 才发送。token 15 分钟过期、只能用一次，并且仍然要求档位 `send` 和白名单。打开 `send` / `allow_sensitive` 仍使用 MCP elicitation。`unbind_mailbox` 只解除绑定，不删除服务器邮件。`CN_MAIL_MCP_SEND_UNSAFE_NO_CONFIRM=1` 是测试用的危险开关，不是默认值。
-4. FETCH 使用 ImapFlow `download`，发出的是 `BODY.PEEK`。未读保持未读。读文件夹用 `readOnly: true`（`EXAMINE`）。写入只包括向 `\Drafts` / `\Sent` 做 IMAP `APPEND`。
+4. 读取邮件使用 ImapFlow 的 `download` 和 `BODY.PEEK`，以保留未读状态。读文件夹时使用 `readOnly: true`（`EXAMINE`）。启用相应权限后，可以向 `\Drafts` 或 `\Sent` 追加邮件，也可以更改标记、复制、移动、归档、移入回收站和管理文件夹。永久删除受第 1 条限制。
 5. 先看信封再决定要不要下载正文。验证码、密码、找回类主题在下载 BODY 之前就分类。搜索结果会涂掉这些主题。`get_message`、附件、回复、转发都会拒绝它们。只有设置文件里的 `allow_sensitive`，或 elicitation 确认后的 `set_settings`，才能打开例外。本机 `config allow-sensitive on` 不弹确认卡。
 6. 授权码不出现在工具结果、stdout 或结构化日志里。绑定页面的响应也不回显授权码。
 7. stdout 只有 MCP JSON-RPC。日志走 stderr。发信审计记录账号、收件人、主题、message-id，不记录授权码。被拦截的邮件只记录 uid 和类别，不记录主题。

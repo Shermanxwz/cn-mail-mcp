@@ -2,11 +2,13 @@
 
 # cn-mail-mcp
 
-面向任意 MCP 客户端（Cursor、VS Code、Claude Desktop、Codex 等）的**安全优先、默认只读**多邮箱 IMAP/SMTP MCP 服务器，内置 **7 大邮箱预设**（QQ、Foxmail、163、126、腾讯企业邮、Gmail、iCloud Mail + 自定义 IMAP/SMTP）、**35 个完整邮件工具**与 **4 级权限模型**。
+在支持 stdio 的 MCP 客户端里检索多个邮箱、阅读完整会话、查看附件或拟写回复。连接使用 IMAP 和 SMTP，**新账号默认只读**。可以先检索邮件，再按需开放草稿、整理或发信权限。
 
-- **当前版本**：`0.2.0`（通用 stdio MCP 服务，遵循 **MCP 2026-07-28 Elicitation** 凭据绑定规范）
-- **零凭据入上下文**：授权码仅存于权限 `0600` 的本机账号文件或 `.env`，严禁进入 Git、模型对话上下文、工具返回值或日志。
-- **安全反馈**：实验项目，非各家官方邮箱连接器（Outlook 请使用官方连接器）。安全漏洞请走 [Private vulnerability reporting](https://github.com/Shermanxwz/cn-mail-mcp/security/advisories/new)，切勿在公开 Issue 粘贴授权码。
+**当前源码版本 0.2.0** 提供 35 个工具，内置 QQ、Foxmail、163、126、腾讯企业邮、Gmail 和 iCloud Mail 七套预设，也可填写自定义服务器。运行需要 Node.js 22 或更高版本及 pnpm。
+
+- **首次使用**　从本仓库构建后，按[绑定指南](docs/onboarding.md)添加邮箱。仅在本机绑定页面或终端输入应用专用密码或授权码，避免粘贴到对话和客户端配置中。
+- **发送邮件**　先看收件人、正文和附件清单，再确认发送。`send_allowlist` 可填写具体地址、`@example.com` 这样的域名或 `*`。星号允许任意收件人，仍需单独确认发送。
+- **项目与反馈**　这是基于 [cn-mail-mcp 上游项目](https://github.com/evilmordy/cn-mail-mcp) 的实验性社区版本。请通过[私密渠道报告漏洞](https://github.com/Shermanxwz/cn-mail-mcp/security/advisories/new)，公开问题中请隐去邮件和账号信息。
 
 ---
 
@@ -15,7 +17,7 @@
 | 模块 | 实现技术与说明 |
 | --- | --- |
 | **运行时与语言** | Node.js 22+、TypeScript（严格类型检查）、pnpm |
-| **MCP 协议层** | `@modelcontextprotocol/server`（stdio JSON-RPC，日志走 `stderr`），完整支持 MCP 2026-07-28 Form + URL Elicitation |
+| **MCP 协议层** | `@modelcontextprotocol/server`（stdio JSON-RPC，日志走 `stderr`），使用 MCP 表单及 URL 交互完成绑定 |
 | **邮件协议栈** | `imapflow`（只读 `EXAMINE` + `BODY.PEEK`，不篡改未读状态）+ `nodemailer`（TLS 1.2+ 强证书校验） |
 | **内容清洗与防护** | `html-to-text`（剥离原始 HTML）+ `zod` Schema 校验 + `<untrusted-email>` 不可信正文包装 + OTP/验证码信封前置拦截 |
 | **凭据安全引导** | `127.0.0.1` 一次性随机令牌 + CSRF 保护本机绑定页，写入 `0600` 账号文件并即时验证 IMAP 登录 |
@@ -68,7 +70,7 @@ pnpm build
 ```
 
 重启客户端后对助手说「**绑定邮箱**」：
-- 支持 MCP 2026-07-28 Elicitation 的客户端会先用表单收集邮箱地址、备注与服务商，再通过 URL Elicitation 打开仅监听 `127.0.0.1` 的一次性页面录入授权码，写入 `0600` 账号文件并自动验证 IMAP。
+- 支持 MCP 表单及 URL 交互的客户端会先用表单收集邮箱地址、备注与服务商，再通过 URL Elicitation 打开仅监听 `127.0.0.1` 的一次性页面录入授权码，写入 `0600` 账号文件并自动验证 IMAP。
 - 也可以在终端运行 `node dist/index.js accounts add`，或在 `.env` 中配置 `MAIL_USER` / `MAIL_AUTH_CODE`（多账号使用 `_2`、`_3` 后缀或 `CN_MAIL_MCP_ACCOUNTS` + `authCodeEnv`）。
 
 ---
@@ -86,10 +88,10 @@ pnpm build
 | **安全发信（4）** | `send_email`、`send_reply`、`send_forward`、`send_draft` | 两步发信：先返回预览与 15 分钟一次性 `confirm_token`，用户同意后第二次携带 token 才连 SMTP |
 | **权限设置（2）** | `get_settings`、`set_settings` | 查看或调整档位、`send_allowlist` 与 `allow_sensitive`（提权需确认） |
 
-开启发信档位 CLI 示例：
+以下示例只允许向一个指定地址发信。请将示例地址换成你的收件人。
 
 ```bash
-node dist/index.js config set-mode send --allow you@qq.com
+node dist/index.js config set-mode send --allow reader@example.com
 ```
 
 ---

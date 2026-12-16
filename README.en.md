@@ -2,11 +2,13 @@
 
 # cn-mail-mcp
 
-A **security-first, read-only-by-default** multi-account IMAP/SMTP MCP server for any stdio MCP client (Cursor, VS Code, Claude Desktop, Codex, etc.), featuring **7 built-in email provider presets** (QQ, Foxmail, 163, 126, Tencent Exmail, Gmail, iCloud Mail + custom IMAP/SMTP), **35 full email tools**, and a **4-tier permission model**.
+Search multiple mailboxes, read conversation threads, inspect attachments and draft replies in an MCP client that supports stdio. The server connects over IMAP and SMTP. **New accounts start read-only.** Enable drafting, mailbox management or sending when you need them.
 
-- **Current Version**: `0.2.0` (standard stdio MCP server implementing **MCP 2026-07-28 Elicitation** for out-of-band credential onboarding)
-- **Zero Credentials in Model Context**: IMAP/SMTP app passwords live strictly in `0600`-permissioned local account files or `.env` — never in git, chat context, tool outputs, or logs.
-- **Security Reporting**: Experimental project, not an official connector for any mail provider (use official connectors for Outlook). Report vulnerabilities via [Private vulnerability reporting](https://github.com/Shermanxwz/cn-mail-mcp/security/advisories/new) — never paste auth codes in public issues.
+**Source version 0.2.0** includes 35 tools and seven presets for QQ, Foxmail, 163, 126, Tencent Exmail, Gmail and iCloud Mail. You can also configure custom servers. Building from this repository requires Node.js 22 or later and pnpm.
+
+- **First connection**　Build the project and follow the [mailbox setup guide](docs/onboarding.md). Enter the app password or authorization code on the local setup page or in your terminal. Keep it out of chat and MCP client configuration.
+- **Sending**　Review recipients, message text and attachments before confirming delivery. The `send_allowlist` accepts individual addresses, domains such as `@example.com` and the wildcard `*`. The wildcard allows any recipient. Each send still requires confirmation.
+- **Project and support**　This experimental community version builds on [upstream cn-mail-mcp](https://github.com/evilmordy/cn-mail-mcp). [Report vulnerabilities privately](https://github.com/Shermanxwz/cn-mail-mcp/security/advisories/new) and omit account details and mail content from public issues.
 
 ---
 
@@ -15,7 +17,7 @@ A **security-first, read-only-by-default** multi-account IMAP/SMTP MCP server fo
 | Layer | Implementation & Details |
 | --- | --- |
 | **Runtime & Language** | Node.js 22+, TypeScript (strict type checking), pnpm |
-| **MCP Protocol Layer** | `@modelcontextprotocol/server` (stdio JSON-RPC on `stdout`, logs on `stderr`), supporting MCP 2026-07-28 Form + URL Elicitation |
+| **MCP Protocol Layer** | `@modelcontextprotocol/server` (stdio JSON-RPC on `stdout`, logs on `stderr`), supporting MCP Form + URL Elicitation |
 | **Mail Protocol Stack** | `imapflow` (read-only `EXAMINE` + `BODY.PEEK` preserving unread state) + `nodemailer` (TLS 1.2+ with strict certificate verification) |
 | **Sanitization & Guardrails** | `html-to-text` (strips raw HTML) + `zod` schema validation + `<untrusted-email>` body wrapping + envelope-first OTP/password-reset redaction |
 | **Secure Onboarding** | One-time CSRF-protected `127.0.0.1` binding page writing `0600` local account files with immediate IMAP login verification |
@@ -68,7 +70,7 @@ Do **not** put auth codes in your client JSON config:
 ```
 
 Restart your client and ask the assistant to **"bind a mailbox"**:
-- Clients supporting MCP 2026-07-28 Elicitation collect address, label, and provider via form elicitation, then open a local `127.0.0.1` one-time page via URL elicitation to enter the auth code securely, save it to a `0600` file, and verify IMAP login.
+- Clients supporting MCP Elicitation collect address, label, and provider via form elicitation, then open a local `127.0.0.1` one-time page via URL elicitation to enter the auth code securely, save it to a `0600` file, and verify IMAP login.
 - Alternatively, run `node dist/index.js accounts add` in your terminal, or configure `.env` (`MAIL_USER` / `MAIL_AUTH_CODE`, with `_2`/`_3` suffixes or `CN_MAIL_MCP_ACCOUNTS` + `authCodeEnv` for multiple accounts).
 
 ---
@@ -86,10 +88,10 @@ Restart your client and ask the assistant to **"bind a mailbox"**:
 | **Two-Step Sending (4)** | `send_email`, `send_reply`, `send_forward`, `send_draft` | Step 1 returns preview + 15-min single-use `confirm_token`; Step 2 sends via SMTP only after explicit confirmation |
 | **Settings (2)** | `get_settings`, `set_settings` | Inspect or update permission tier, `send_allowlist`, and `allow_sensitive` (elevation requires confirmation) |
 
-Enable `send` mode via CLI:
+To allow one recipient, replace the example address below with that recipient’s address.
 
 ```bash
-node dist/index.js config set-mode send --allow you@qq.com
+node dist/index.js config set-mode send --allow reader@example.com
 ```
 
 ---
